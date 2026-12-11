@@ -129,6 +129,12 @@ class PortfolioProposal(StrictModel):
     confidence: float = Field(ge=0, le=1)
     expected_horizon_days: int = Field(ge=1, le=15)
     desired_portfolio_risk_pct: float = Field(ge=0, le=2.0)
+    # F22 (2026-12-11): the PM's entry price cap, as a structured field the
+    # limit walk ENFORCES. CAT (12-10) wrote "9.92 or better; do not chase
+    # toward the 10.78 natural" into the thesis prose and the walk filled
+    # 10.18, ~6% past the risk-approved loss. None means the engine's
+    # normal walk toward natural (bounded by the risk budget) applies.
+    max_entry_debit: float | None = Field(default=None, gt=0)
     thesis: str
     catalyst_summary: str
     key_supporting_evidence: list[str]

@@ -56,9 +56,12 @@ from alpha_council.utils.ids import scan_id as make_scan_id
 from alpha_council.utils.time import (
     ET,
     competition_flatten_at,
+    effective_cutoff_time,
     et_now,
     is_trading_day,
+    minutes_to_close,
     parse_et_time,
+    set_market_calendar,
     to_et,
     utc_now,
 )
@@ -79,6 +82,8 @@ class SchedulerConfig:
     briefing_time: str = "08:45"
     lessons_time: str = "16:15"
     flatten_time: str = "15:45"
+    scan_budget_seconds: int = 900
+    scan_warn_seconds: int = 420
 
     @classmethod
     def from_config(cls, scoring: dict[str, Any],
@@ -99,6 +104,8 @@ class SchedulerConfig:
             new_trade_cutoff=hard.get("new_trade_cutoff_et", "15:20"),
             briefing_time=s.get("briefing_et", "08:45"),
             lessons_time=s.get("lessons_et", "16:15"),
+            scan_budget_seconds=int(s.get("scan_budget_seconds", 900)),
+            scan_warn_seconds=int(s.get("scan_warn_seconds", 420)),
         )
 
 
@@ -201,6 +208,18 @@ class TradingSession:
 
     async def refresh_discovery(self) -> None:
         await self.morning_reset()
+        # F20: keep the broker calendar current across a long-lived
+        # process. A failure degrades to whatever was loaded at startup
+        # (or the static 2026 sets), never aborts the morning.
+        try:
+            days, span = await self.orders.api.market_calendar()
+            if days:
+                count = set_market_calendar(days, span)
+                await self.log("INFO", "CALENDAR_REFRESHED",
+                               f"{count} sessions loaded "
+                               f"({span[0]}..{span[1]})")
+        except Exception as exc:  # noqa: BLE001 - calendar is best-effort
+            await self.log("WARN", "CALENDAR_REFRESH_FAILED", str(exc)[:200])
         result = await self.screeners.probe_entitlements()
         await self.log("INFO", "DISCOVERY_REFRESH",
                        "screener entitlements probed", result)
@@ -264,9 +283,48 @@ class TradingSession:
         cooldown_h = float(cfg.get("abstain_cooldown_hours", 2.0))
         rescore = float(cfg.get("abstain_rescore_delta", 4.0))
         rejection_h = float(cfg.get("rejection_cooldown_hours", 4.0))
+        reentry_h = float(cfg.get("reentry_cooldown_hours", 24.0))
+        option_held = {p.symbol
+                       for p in getattr(self.monitor, "tracked", []) or []}
 
         eligible: list[CandidateFeatures] = []
         for candidate in finalists:
+            # F5 (2026-12-11): a name with an OPEN options position does
+            # not get another options council seat - the Constitution's
+            # RISK_SYMBOL_STACKED would refuse it anyway; skipping here
+            # saves the council spend (ARM, 12-11: re-counciled 2h after
+            # entry with ARM still open; only budget arithmetic stopped a
+            # second spread).
+            if candidate.symbol in option_held:
+                await self.log(
+                    "INFO", "COUNCIL_SKIP_OPEN_POSITION",
+                    f"{candidate.symbol}: options position already open; "
+                    "seat passes on")
+                continue
+            # Options re-entry cooldown (2026-12-11): a symbol that CLOSED
+            # an options trade recently is not re-counciled. Six same-name
+            # re-entry attempts Dec 7-11 (CRWD 13 minutes after its own
+            # stop; BMNR 4.5h after, passing PM AND Red Team with only an
+            # unfilled walk in the way). The stock sleeve had this gate;
+            # the options track did not.
+            if reentry_h > 0:
+                cutoff_c = (utc_now()
+                            - timedelta(hours=reentry_h)).isoformat()
+                closed = await self.db.fetchone(
+                    "SELECT t.closed_at, t.exit_reason FROM trade_journal t "
+                    "JOIN decisions d ON d.decision_id = t.decision_id "
+                    "WHERE d.symbol = ? AND t.closed_at IS NOT NULL "
+                    "AND t.closed_at >= ? "
+                    "ORDER BY t.closed_at DESC LIMIT 1",
+                    (candidate.symbol, cutoff_c))
+                if closed is not None:
+                    await self.log(
+                        "INFO", "COUNCIL_SKIP_RECENT_EXIT",
+                        f"{candidate.symbol}: closed "
+                        f"{str(closed.get('exit_reason') or '?')} at "
+                        f"{str(closed['closed_at'])[:16]}Z within "
+                        f"{reentry_h:.0f}h; seat passes on")
+                    continue
             # Hackathon review idea #2 (deterministic half): a thesis the
             # Risk Constitution refused or the Red Team vetoed does not
             # re-consume a council seat the same session. Only genuine
@@ -339,6 +397,30 @@ class TradingSession:
 
         async with self._scan_lock:
             await self.morning_reset()
+
+            # F20 (2026-12-11): fixed cron slots do not know about early
+            # closes. A 13:30 scan on a 13:00-close day would funnel a
+            # closed market; the cutoff latch below shifts with the close.
+            now_et = to_et(utc_now())
+            to_close = minutes_to_close(utc_now())
+            if to_close is None or to_close <= 0:
+                await self.log("WARN", "SCAN_SKIPPED_MARKET_CLOSED",
+                               "scan slot falls outside the trading session "
+                               f"(minutes_to_close={to_close})")
+                return
+            if not self.cutoff_reached:
+                cutoff_cfg = (self.risk_config.get("hard", {})
+                              .get("new_trade_cutoff_et", "15:35"))
+                cutoff_t = effective_cutoff_time(now_et.date(),
+                                                 parse_et_time(cutoff_cfg))
+                if now_et.time() >= cutoff_t:
+                    self.cutoff_reached = True
+                    await self.log(
+                        "INFO", "NEW_TRADE_CUTOFF",
+                        f"effective cutoff {cutoff_t:%H:%M} ET reached "
+                        "(early-close aware); no further entries",
+                        {"trades_opened": self.summary.trades_opened})
+
             scan_id = make_scan_id()
             self.summary.scans += 1
             rejections = RejectionLog(
@@ -351,29 +433,72 @@ class TradingSession:
                                "could not read account state")
                 return
 
+            # F21 (2026-12-11): the funnel runs under a hard deadline. The
+            # Dec 1-4 degraded-pool episode produced 266-336 MINUTE scans -
+            # each request slow but alive, so no per-request timeout ever
+            # tripped - which starved councils for four sessions. A slot
+            # that cannot finish inside the budget is sacrificed loudly;
+            # the next slot starts clean.
+            scan_started = utc_now().timestamp()
+            budget_s = float(self.config.get("schedule", {})
+                             .get("scan_budget_seconds", 900))
+            warn_s = float(self.config.get("schedule", {})
+                           .get("scan_warn_seconds", 420))
+
+            async def bounded(coro: Awaitable[Any], phase: str) -> Any:
+                remaining = scan_started + budget_s - utc_now().timestamp()
+                if remaining <= 0:
+                    raise TimeoutError(phase)
+                try:
+                    return await asyncio.wait_for(coro, timeout=remaining)
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(phase) from exc
+
             # Discovery runs here so news can be fetched for the dynamic
             # universe, not just Core. scanner.run() refreshes again, which
             # costs two screener requests and keeps the scanner's contract
             # unchanged.
             now = utc_now()
-            symbols = await self.scanner.discovery.refresh(now=now)
-            intel, benchmark_return, _, raw_events = \
-                await self._gather_intelligence(symbols, now)
-            injected = self._inject_offcore_news(symbols, intel, raw_events,
-                                                 now)
-            if injected:
-                await self.log("INFO", "NEWS_INJECTION",
-                               f"{injected} off-universe symbol(s) injected "
-                               "from material news", {"scan_id": scan_id})
+            try:
+                symbols = await bounded(
+                    self.scanner.discovery.refresh(now=now), "discovery")
+                intel, benchmark_return, _, raw_events = await bounded(
+                    self._gather_intelligence(symbols, now), "intelligence")
+                injected = self._inject_offcore_news(symbols, intel,
+                                                     raw_events, now)
+                if injected:
+                    await self.log("INFO", "NEWS_INJECTION",
+                                   f"{injected} off-universe symbol(s) "
+                                   "injected from material news",
+                                   {"scan_id": scan_id})
 
-            result = await self.scanner.run(
-                scan_id, tier=self.tiers.tier, intel_by_symbol=intel,
-                benchmark_return=benchmark_return, now=now)
+                result = await bounded(self.scanner.run(
+                    scan_id, tier=self.tiers.tier, intel_by_symbol=intel,
+                    benchmark_return=benchmark_return, now=now), "funnel")
+            except TimeoutError as exc:
+                elapsed = utc_now().timestamp() - scan_started
+                await self.log(
+                    "ERROR", "SCAN_TIMEOUT",
+                    f"scan exceeded its {budget_s:.0f}s budget in the "
+                    f"{exc} phase after {elapsed:.0f}s; slot sacrificed",
+                    {"scan_id": scan_id, "phase": str(exc),
+                     "elapsed_seconds": round(elapsed, 1),
+                     "budget_seconds": budget_s})
+                return
             await self.scanner.persist(result)
 
+            elapsed = utc_now().timestamp() - scan_started
+            if elapsed > warn_s:
+                await self.log(
+                    "WARN", "SCAN_SLOW",
+                    f"scan took {elapsed:.0f}s against a {warn_s:.0f}s "
+                    "healthy bound; watch the next slots (F21 signature)",
+                    {"scan_id": scan_id,
+                     "elapsed_seconds": round(elapsed, 1)})
             await self.log("INFO", "SCAN_COMPLETE",
                            f"{len(result.final)} final candidates",
                            {"scan_id": scan_id,
+                            "duration_seconds": round(elapsed, 1),
                             "discovery": len(result.discovery_symbols),
                             "stage0": len(result.stage0),
                             "prescored": len(result.prescored),
@@ -945,7 +1070,9 @@ class TradingSession:
             open_risk_dollars=open_risk,
             sector_risk_dollars=sector_risk,
             open_position_count=len(open_rows),
-            open_decision_ids={r["decision_id"] for r in open_rows})
+            open_decision_ids={r["decision_id"] for r in open_rows},
+            open_symbols={str(r.get("symbol") or "") for r in open_rows
+                          if r.get("symbol")})
 
     def _portfolio_summary(self, state: PortfolioState) -> dict[str, Any]:
         out = {

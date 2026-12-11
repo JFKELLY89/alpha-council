@@ -364,12 +364,21 @@ def test_price_rule_honors_a_written_window_only():
                               NOW + timedelta(minutes=15), state) is not None
 
 
-def test_time_invalidation_measures_elapsed_days():
+def test_time_invalidation_measures_elapsed_trading_days():
+    """F19 (2026-12-11): TIME rules count TRADING days, not wall-clock.
+
+    NOW is Tuesday. Four wall days back lands on Friday: only ~2 trading
+    sessions have elapsed, so a 3-day rule must NOT fire (the old
+    wall-clock measure fired it). Six wall days back (Wednesday) is ~4
+    sessions: it fires.
+    """
     rules = [InvalidationRule(rule_type="TIME",
                               description="thesis needs 3 days",
                               threshold=3.0, comparator="GTE")]
-    opened = NOW - timedelta(days=4)
-    assert check_invalidation(rules, 204.0, None, opened, NOW) is not None
+    assert check_invalidation(rules, 204.0, None, NOW - timedelta(days=4),
+                              NOW) is None
+    assert check_invalidation(rules, 204.0, None, NOW - timedelta(days=6),
+                              NOW) is not None
     assert check_invalidation(rules, 204.0, None, NOW - timedelta(days=1),
                               NOW) is None
 

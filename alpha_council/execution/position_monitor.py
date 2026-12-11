@@ -21,6 +21,7 @@ Place at: alpha_council/execution/position_monitor.py
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Sequence
@@ -43,11 +44,22 @@ from alpha_council.utils.time import (
     is_flatten_due,
     is_rth,
     iso_utc,
+    minutes_since_open,
+    minutes_to_close,
     to_et,
+    trading_days_elapsed,
     utc_now,
 )
 
 ADVISORY_CONFIDENCES = {DataConfidence.HIGH, DataConfidence.MEDIUM}
+
+# F18 (2026-12-11): exits that harvest or wind down a position have hours
+# of runway and retry every poll; only thesis-failure exits should pay the
+# urgent walk's full concession to the raw bid/ask cross. CAT (12-11): a
+# target exit at 09:46 conceded 22% in 76 seconds at the widest spreads of
+# the day and turned the desk's first target hit into a -$130 loser.
+PATIENT_EXIT_REASONS = {ExitReason.UNDERLYING_TARGET, ExitReason.PROFIT_TARGET,
+                        ExitReason.TIME_STOP}
 
 
 @dataclass(slots=True)
@@ -153,7 +165,9 @@ def evaluate_exit(position: MonitoredPosition, underlying: float,
             position.invalidation, underlying, vwap, position.opened_at, now,
             breach_since=position.breach_since,
             default_confirm_minutes=float(
-                primary.get("vwap_invalidation_confirm_minutes", 30)))
+                primary.get("vwap_invalidation_confirm_minutes", 30)),
+            close_window_minutes=float(
+                primary.get("close_confirm_window_minutes", 15)))
         if fired is not None:
             return ExitDecision(True, ExitReason.UNDERLYING_INVALIDATION,
                                 fired, triggers_evaluated=evaluated)
@@ -194,7 +208,8 @@ def check_invalidation(rules: Sequence[InvalidationRule], underlying: float,
                        vwap: float | None, opened_at: datetime,
                        now: datetime,
                        breach_since: dict[int, datetime] | None = None,
-                       default_confirm_minutes: float = 0.0) -> str | None:
+                       default_confirm_minutes: float = 0.0,
+                       close_window_minutes: float = 15.0) -> str | None:
     """Evaluate PM invalidation rules against the underlying.
 
     Rules referencing anything the system cannot observe in real time are
@@ -222,9 +237,27 @@ def check_invalidation(rules: Sequence[InvalidationRule], underlying: float,
         if rule.threshold is None or rule.comparator is None:
             continue
 
+        close_gated = False
         if rule.rule_type == "PRICE":
             observed, reference = underlying, rule.threshold
-            confirm = _confirm_minutes(rule.description, 0.0)
+            # F12 (2026-12-11): honor the PM's own wording. Before this,
+            # every PRICE rule fired on first touch - 12 of 12 lifetime
+            # exits on "closes below X" rules fired intraday, ~-$1,334
+            # attributable. Precedence: an explicit written hold ("for 30
+            # minutes") > an intraday-bar close ("two 15-minute closes" ->
+            # hold one bar) > session-close wording ("closes below",
+            # "daily close" -> can only fire in the last minutes of the
+            # session, when price ~= close) > bare level (fires on touch).
+            explicit = _confirm_minutes(rule.description, -1.0)
+            bar = _bar_close_minutes(rule.description)
+            if explicit >= 0:
+                confirm = explicit
+            elif bar is not None:
+                confirm = bar
+            elif _is_close_worded(rule.description):
+                confirm, close_gated = 0.0, True
+            else:
+                confirm = 0.0
         elif rule.rule_type == "VWAP":
             observed = underlying
             same_session = to_et(now).date() == to_et(opened_at).date()
@@ -233,7 +266,10 @@ def check_invalidation(rules: Sequence[InvalidationRule], underlying: float,
             confirm = _confirm_minutes(rule.description,
                                        default_confirm_minutes)
         elif rule.rule_type == "TIME":
-            observed = (now - opened_at).total_seconds() / 86400.0
+            # F19 (2026-12-11): elapsed TRADING days, not wall-clock days.
+            # "Exit after three trading days" on a Friday open used to
+            # fire Monday morning because the weekend counted as 2.0.
+            observed = trading_days_elapsed(opened_at, now)
             reference = rule.threshold
             confirm = 0.0
         else:
@@ -248,8 +284,13 @@ def check_invalidation(rules: Sequence[InvalidationRule], underlying: float,
         held_minutes = (now - since).total_seconds() / 60.0
         if held_minutes < confirm:
             continue                        # breached, not yet confirmed
+        if close_gated:
+            to_close = minutes_to_close(now)
+            if to_close is None or to_close > close_window_minutes:
+                continue                    # breached, but not near a close
         return (f"{rule.rule_type} invalidation: {observed:.2f} "
-                f"{rule.comparator} {reference:.2f} held {held_minutes:.0f}m "
+                f"{rule.comparator} {reference:.2f} held {held_minutes:.0f}m"
+                f"{' (close-confirmed)' if close_gated else ''} "
                 f"({rule.description[:60]})")
     return None
 
@@ -260,11 +301,45 @@ def _confirm_minutes(description: str, default: float) -> float:
     Honors the PM's own wording ("for 30 consecutive minutes", "for 15
     min") when present; otherwise ``default``.
     """
-    import re
-
     match = re.search(r"\bfor\s+(\d+)\s*(?:consecutive\s+)?min",
                       description or "", re.IGNORECASE)
     return float(match.group(1)) if match else default
+
+
+_BAR_CLOSE = re.compile(
+    r"\b(\d{1,3})\s*[-\s]?\s*min(?:ute)?s?\b[^.;]{0,30}?\bclos",
+    re.IGNORECASE)
+
+_CLOSE_WORDED = re.compile(
+    r"(?:\bdaily\s+close\b|\bclosing\s+price\b|\bat\s+the\s+close\b"
+    r"|\bon\s+a\s+clos|\bclosing\s+basis\b|\bend[-\s]of[-\s]day\b"
+    r"|\bcloses?\s+(?:the\s+)?(?:day|session)\b"
+    r"|\bclos(?:e|es|ed|ing)\s+(?:back\s+)?(?:at\s+or\s+)?"
+    r"(?:below|above|under|over|beneath|through)\b)",
+    re.IGNORECASE)
+
+
+def _bar_close_minutes(description: str) -> float | None:
+    """Bar size when the rule is worded against intraday-bar closes.
+
+    "two consecutive 15-minute closes at or above X" cannot be verified
+    bar-by-bar from a quote poll, but requiring the breach to HOLD one
+    bar's width is the faithful mechanical floor: a one-tick wick no
+    longer counts as a close.
+    """
+    match = _BAR_CLOSE.search(description or "")
+    return float(match.group(1)) if match else None
+
+
+def _is_close_worded(description: str) -> bool:
+    """True when the PM wrote the rule against the SESSION close.
+
+    "closes below", "daily close above", "on a closing basis" - wording
+    the old evaluator ignored, firing on first touch instead (F12).
+    Proximity wording ("close to the level") does not match: the close
+    verb must come with a direction.
+    """
+    return bool(_CLOSE_WORDED.search(description or ""))
 
 
 def _comparator_fires(observed: float, comparator: str,
@@ -318,6 +393,9 @@ class PositionMonitor:
         # Decisions whose exit is waiting for the options market to open,
         # so the wait is logged once instead of every 2-minute poll.
         self._exit_awaiting_rth: set[str] = set()
+        # Patient exits deferred past the opening auction (F18), logged
+        # once per episode like the RTH wait above.
+        self._exit_deferred_open: set[str] = set()
         # Wall clock of the previous poll, for gap detection on resume.
         self._last_poll_at: datetime | None = None
         # Positions whose stale-quote skip was already logged this
@@ -417,6 +495,7 @@ class PositionMonitor:
         if not self._positions:
             return decisions
 
+        primary_cfg = self.risk_config.get("exits", {}).get("primary", {})
         gap_note = monitor_gap_warning(
             last_poll, now,
             float(self.risk_config.get("exits", {})
@@ -510,6 +589,29 @@ class PositionMonitor:
                             decision_id=position.decision_id)
                     continue
                 self._exit_awaiting_rth.discard(position.decision_id)
+                # F18 (2026-12-11): a PATIENT exit does not trade into the
+                # opening auction, where option spreads are at their daily
+                # widest. CAT's 09:46 target exit crossed a morning spread
+                # and gave back ~$210 vs the prior close's marks. The
+                # trigger keeps re-evaluating; if it still holds minutes
+                # later, the exit runs against tradeable quotes.
+                avoid = float(primary_cfg.get("avoid_open_minutes", 10))
+                since_open = minutes_since_open(now)
+                if (decision.reason in PATIENT_EXIT_REASONS
+                        and since_open is not None
+                        and 0 <= since_open < avoid):
+                    if position.decision_id not in self._exit_deferred_open:
+                        self._exit_deferred_open.add(position.decision_id)
+                        await self.db.log_event(
+                            "INFO", "position_monitor",
+                            "EXIT_DEFERRED_OPEN_AUCTION",
+                            f"{position.symbol}: {decision.reason} holds but "
+                            f"only {since_open:.0f}m since the open; walking "
+                            f"after minute {avoid:.0f} when spreads tighten",
+                            {"reason": str(decision.reason)},
+                            decision_id=position.decision_id)
+                    continue
+                self._exit_deferred_open.discard(position.decision_id)
                 await self.close(position, decision, now)
         return decisions
 
@@ -617,6 +719,18 @@ class PositionMonitor:
             except Exception:  # noqa: BLE001 - fall back to entry quotes
                 pass
 
+        # F18 (2026-12-11): a patient exit (target/profit/time) concedes to
+        # a FLOOR tied to the current mid, not to the raw bid/ask cross,
+        # and waits longer per rung. Unfilled is acceptable: the trigger
+        # re-fires next poll against fresh marks. Thesis-failure exits
+        # (invalidation, premium stop) keep the urgent walk unchanged.
+        patient = decision.reason in PATIENT_EXIT_REASONS
+        primary_cfg = self.risk_config.get("exits", {}).get("primary", {})
+        floor_pct = (float(primary_cfg.get("patient_floor_pct_of_mid", 0.85))
+                     if patient else None)
+        step_wait = (float(primary_cfg.get("patient_step_wait_seconds", 60))
+                     if patient else None)
+
         # The REAL decision id, not a synthetic "{id}_x": orders.decision_id
         # is a foreign key into decisions, and the suffix made every close
         # order's audit row fail it (caught live 2026-09-02 on the first
@@ -626,7 +740,9 @@ class PositionMonitor:
             position.structure, position.decision_id, position.qty,
             max_allowed_debit=position.structure.natural_debit, closing=True,
             close_adjusted_mid=close_mid,
-            close_conservative=close_conservative)
+            close_conservative=close_conservative,
+            close_floor_pct_of_mid=floor_pct,
+            step_wait_seconds=step_wait)
 
         await self.orders.record_calibration(
             outcome, position.structure,

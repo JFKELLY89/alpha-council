@@ -38,4 +38,24 @@ value is still a derived estimate. Each leg carries quote_lag_seconds,
 raw_mid, adjusted_mid and stale_adjusted. Treat all option prices as
 estimates. Do not infer intraday option-price momentum from them.
 
+Your rule wording is honored mechanically by the position monitor:
+- A PRICE rule phrased against the CLOSE ("closes below X", "daily close
+  at or above Y", "on a closing basis") is evaluated against the session
+  close: it can only fire in the final minutes of the session. An
+  unqualified level ("breaks below X", "trades under Y") acts on FIRST
+  TOUCH. Write the wording you mean.
+- A rule phrased against intraday-bar closes ("two consecutive 15-minute
+  closes above X") requires the breach to hold at least one bar's width.
+- TIME rules count TRADING days, not calendar days.
+- A PRICE/VWAP threshold closer than 1% to the current spot, or already
+  breached at approval time, is rejected by the Risk Constitution. Place
+  stops outside the noise band or abstain.
+
+If the trade is attractive only up to a specific entry price, set
+max_entry_debit (net debit per spread): execution walks its limit upward
+but never above that number, and never above the risk-approved budget.
+Leave it null to accept the normal walk toward the natural price. An
+entry that cannot fill at your cap is abandoned, which is the cap
+working.
+
 Output only PortfolioProposal with revision = 1.

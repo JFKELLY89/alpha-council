@@ -347,6 +347,9 @@ class Orchestrator:
             option_data_confidence=option_confidence,
             final_opportunity_score=candidate.final_opportunity_score,
             market_open=True,
+            # F10: the Constitution tests stop geometry against spot.
+            invalidation_rules=(council.final_proposal.invalidation
+                                if council.final_proposal else []),
         )
         evaluation = self.constitution.evaluate(
             request, portfolio, tier=self.tiers.tier,
@@ -437,12 +440,6 @@ class Orchestrator:
             await self.journal.record_structures(decision_id, [selected],
                                                  candidate_id)
 
-        await self.db.log_event(
-            "INFO", "orchestrator", "STAGE_SUBMITTING",
-            f"{candidate.symbol} qty {evaluation.approved_qty}",
-            {"decision_id": decision_id})
-        await self.journal.transition(decision_id,
-                                      DecisionState.ORDER_SUBMITTED)
         # Walk ceiling: the granted risk BUDGET per spread, not the initial
         # limit. approved_max_loss/qty equals the initial limit debit by
         # construction, and a ceiling equal to the first rung means the
@@ -450,6 +447,25 @@ class Orchestrator:
         budget = evaluation.approved_risk_budget or evaluation.approved_max_loss
         max_debit = budget / max(1, evaluation.approved_qty) / 100.0
         max_debit = max(max_debit, selected.initial_limit_debit)
+        # F22 (2026-12-11): the PM's structured entry cap binds the walk.
+        # CAT (12-10) wrote "9.92 or better; do not chase" in prose and the
+        # walk filled 10.18. A cap below every rung collapses the ladder to
+        # one attempt at the cap; unfilled-at-the-PM's-price is the rule
+        # working, not a defect.
+        pm_cap = (council.final_proposal.max_entry_debit
+                  if council.final_proposal else None)
+        if pm_cap is not None:
+            max_debit = min(max_debit, pm_cap)
+        await self.db.log_event(
+            "INFO", "orchestrator", "STAGE_SUBMITTING",
+            f"{candidate.symbol} qty {evaluation.approved_qty}",
+            {"decision_id": decision_id,
+             "walk_ceiling_debit": round(max_debit, 4),
+             "pm_entry_cap": pm_cap,
+             "worst_case_loss": round(
+                 max_debit * 100 * evaluation.approved_qty, 2)})
+        await self.journal.transition(decision_id,
+                                      DecisionState.ORDER_SUBMITTED)
         execution = await self.orders.execute_with_walk(
             selected, decision_id, evaluation.approved_qty, max_debit)
 

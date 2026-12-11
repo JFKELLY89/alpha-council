@@ -29,14 +29,19 @@ from alpha_council.models.enums import (
     Verdict,
 )
 from alpha_council.models.risk import RiskEvaluation, RiskViolation
-from alpha_council.models.trading import OptionStructure
+from alpha_council.models.trading import InvalidationRule, OptionStructure
 from alpha_council.risk.position_sizing import (
     SizingResult,
     max_qty_under_portfolio_limits,
     portfolio_risk_room,
     size_position,
 )
-from alpha_council.utils.time import parse_et_time, to_et, utc_now
+from alpha_council.utils.time import (
+    effective_cutoff_time,
+    parse_et_time,
+    to_et,
+    utc_now,
+)
 
 ALLOWED_STRATEGIES = {StrategyType.BULL_CALL_DEBIT, StrategyType.BEAR_PUT_DEBIT}
 
@@ -96,6 +101,11 @@ class PortfolioState:
     sector_risk_dollars: dict[str, float] = field(default_factory=dict)
     open_position_count: int = 0
     open_decision_ids: set[str] = field(default_factory=set)
+    # Underlyings with an OPEN options position (F5, 2026-12-11): a second
+    # spread on the same name is concentration the per-trade caps cannot
+    # see. Six same-name re-entry/stacking attempts Dec 7-11 reached risk
+    # with nothing but budget arithmetic in the way.
+    open_symbols: set[str] = field(default_factory=set)
 
     @property
     def daily_drawdown_pct(self) -> float:
@@ -139,6 +149,10 @@ class TradeRequest:
     # event-track bar, since EVENT scores carry the ~50-neutral catalyst
     # drag that MOMENTUM scoring omits.
     candidate_track: str | None = None
+    # The PM's invalidation rules, so stop GEOMETRY is enforceable here
+    # (F10, 2026-12-11): a stop inside the noise band, or already breached
+    # at approval time, is a coin-flip with a fee, not a thesis test.
+    invalidation_rules: list[InvalidationRule] = field(default_factory=list)
 
 
 class RiskConstitution:
@@ -174,6 +188,7 @@ class RiskConstitution:
         halt = self._check_halts(request, portfolio, paper_mode, v)
         self._check_eligibility(request, tier_cfg, now, v)
         self._check_structure(s, tier_cfg, v)
+        self._check_stop_geometry(request, v)
         self._check_duplicates(request, portfolio, v)
 
         sizing = self._size(request, portfolio, s, v)
@@ -255,13 +270,18 @@ class RiskConstitution:
                 rule_id="RISK_MARKET_CLOSED", severity=Severity.BLOCK,
                 message="market is closed"))
 
+        # F20 (2026-12-11): on an early-close day the cutoff shifts earlier
+        # by the margin it keeps before a normal close; a fixed 15:35 would
+        # sit 2h35m past a 13:00 close.
         cutoff = self.hard.get("new_trade_cutoff_et", "15:20")
-        if to_et(now).time() >= parse_et_time(cutoff):
+        cutoff_t = effective_cutoff_time(to_et(now).date(),
+                                         parse_et_time(cutoff))
+        if to_et(now).time() >= cutoff_t:
             v.append(RiskViolation(
                 rule_id="RISK_AFTER_CUTOFF", severity=Severity.BLOCK,
-                message=f"past the {cutoff} ET new-trade cutoff",
+                message=f"past the {cutoff_t:%H:%M} ET new-trade cutoff",
                 observed_value=to_et(now).strftime("%H:%M"),
-                allowed_value=cutoff))
+                allowed_value=f"{cutoff_t:%H:%M}"))
 
         for label, conf in (("equity", request.equity_data_confidence),
                             ("option", request.option_data_confidence)):
@@ -381,6 +401,49 @@ class RiskConstitution:
                 observed_value=s.initial_limit_debit,
                 allowed_value=s.natural_debit))
 
+    def _check_stop_geometry(self, request: TradeRequest,
+                             v: list[RiskViolation]) -> None:
+        """F10 (2026-12-11): deterministic stop-placement gates.
+
+        Evidence: AAL's stop sat 0.2% from its breakeven, MSTR's stop was
+        already breached at council time ("born invalidated", closed in
+        minutes), and the week of Dec 7-11 closed 15 of 15 options trades
+        on UNDERLYING_INVALIDATION with cushions of 0.2-1.6% on names with
+        2-5% intraday ranges. A PRICE/VWAP threshold inside the noise band
+        is a noise detector wired to the sell button; one already breached
+        is a position opened in its own exit condition.
+        """
+        spot = request.structure.underlying_price
+        if not spot or spot <= 0:
+            return                      # no reference price; nothing to test
+        fires = {"LT": lambda o, t: o < t, "LTE": lambda o, t: o <= t,
+                 "GT": lambda o, t: o > t, "GTE": lambda o, t: o >= t}
+        min_dist = float(self.hard.get("min_stop_distance_pct", 1.0))
+        for rule in request.invalidation_rules or []:
+            if rule.rule_type not in ("PRICE", "VWAP"):
+                continue
+            if rule.threshold is None or rule.comparator is None:
+                continue
+            if fires.get(rule.comparator, lambda o, t: False)(
+                    spot, rule.threshold):
+                v.append(RiskViolation(
+                    rule_id="RISK_STOP_BORN_BREACHED", severity=Severity.BLOCK,
+                    message=f"{rule.rule_type} rule already true at approval: "
+                            f"spot {spot:.2f} {rule.comparator} "
+                            f"{rule.threshold:.2f}",
+                    observed_value=round(spot, 4),
+                    allowed_value=rule.threshold))
+                continue
+            distance_pct = abs(spot - rule.threshold) / spot * 100.0
+            if distance_pct < min_dist:
+                v.append(RiskViolation(
+                    rule_id="RISK_STOP_TOO_TIGHT", severity=Severity.BLOCK,
+                    message=f"{rule.rule_type} threshold {rule.threshold:.2f} "
+                            f"is {distance_pct:.2f}% from spot {spot:.2f}, "
+                            f"inside the {min_dist:.2f}% noise floor",
+                    observed_value=round(distance_pct, 3),
+                    allowed_value=min_dist))
+
     def _check_duplicates(self, request: TradeRequest,
                           portfolio: PortfolioState,
                           v: list[RiskViolation]) -> None:
@@ -389,6 +452,16 @@ class RiskConstitution:
                 rule_id="RISK_DUPLICATE_ORDER", severity=Severity.BLOCK,
                 message=f"an order already exists for {request.decision_id}",
                 observed_value=request.decision_id))
+
+        if (not bool(self.hard.get("allow_same_symbol_stacking", False))
+                and request.symbol.upper() in {s.upper() for s
+                                               in portfolio.open_symbols}):
+            v.append(RiskViolation(
+                rule_id="RISK_SYMBOL_STACKED", severity=Severity.BLOCK,
+                message=f"an options position in {request.symbol} is already "
+                        "open; stacking a second spread on one underlying "
+                        "is prohibited (F5)",
+                observed_value=request.symbol))
 
         max_positions = int(self.hard.get("max_concurrent_positions", 5))
         if portfolio.open_position_count >= max_positions:

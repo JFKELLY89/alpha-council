@@ -34,6 +34,48 @@ MARKET_HOLIDAYS_2026 = {
 }
 EARLY_CLOSE_DAYS_2026 = {date(2026, 11, 27), date(2026, 12, 24)}
 
+# ----------------------------------------------------------------------
+# broker-fed market calendar (F20, 2026-12-11)
+#
+# The static sets above cover 2026 only; past them every weekday would
+# count as a full session. When the launcher loads /v2/calendar from the
+# broker, dates INSIDE the loaded span defer to it entirely (a weekday
+# missing from the span's days is a holiday); dates outside the span fall
+# back to the static sets, so a failed fetch degrades to the pre-F20
+# behavior instead of an empty calendar.
+# ----------------------------------------------------------------------
+
+_CAL_DAYS: dict[date, tuple[time, time]] = {}
+_CAL_SPAN: tuple[date, date] | None = None
+
+
+def set_market_calendar(days: dict[date, tuple[time, time]],
+                        span: tuple[date, date] | None = None) -> int:
+    """Install the broker calendar. ``days`` maps each TRADING day to its
+    (open, close); ``span`` is the queried range (defaults to the days'
+    own extent). Returns the number of sessions installed."""
+    global _CAL_SPAN
+    _CAL_DAYS.clear()
+    _CAL_DAYS.update(days)
+    if span is None:
+        span = (min(days), max(days)) if days else None
+    _CAL_SPAN = span
+    return len(_CAL_DAYS)
+
+
+def clear_market_calendar() -> None:
+    global _CAL_SPAN
+    _CAL_DAYS.clear()
+    _CAL_SPAN = None
+
+
+def market_calendar_span() -> tuple[date, date] | None:
+    return _CAL_SPAN
+
+
+def _calendar_covers(d: date) -> bool:
+    return _CAL_SPAN is not None and _CAL_SPAN[0] <= d <= _CAL_SPAN[1]
+
 
 # ----------------------------------------------------------------------
 # conversion
@@ -111,10 +153,20 @@ def age_seconds(ts: datetime | None, now: datetime | None = None) -> float | Non
 # ----------------------------------------------------------------------
 
 def is_trading_day(d: date) -> bool:
+    if _calendar_covers(d):
+        return d in _CAL_DAYS
     return d.weekday() < 5 and d not in MARKET_HOLIDAYS_2026
 
 
+def session_open_time(d: date) -> time:
+    if _calendar_covers(d) and d in _CAL_DAYS:
+        return _CAL_DAYS[d][0]
+    return RTH_OPEN
+
+
 def session_close_time(d: date) -> time:
+    if _calendar_covers(d) and d in _CAL_DAYS:
+        return _CAL_DAYS[d][1]
     return EARLY_CLOSE if d in EARLY_CLOSE_DAYS_2026 else RTH_CLOSE
 
 
@@ -123,7 +175,7 @@ def session_bounds(d: date) -> tuple[datetime, datetime] | None:
     if not is_trading_day(d):
         return None
     return (
-        datetime.combine(d, RTH_OPEN, tzinfo=ET),
+        datetime.combine(d, session_open_time(d), tzinfo=ET),
         datetime.combine(d, session_close_time(d), tzinfo=ET),
     )
 
@@ -162,6 +214,51 @@ def trading_days_between(start: date, end: date) -> list[date]:
             days.append(cursor)
         cursor += timedelta(days=1)
     return days
+
+
+def trading_days_elapsed(start: datetime, end: datetime) -> float:
+    """Elapsed market time between two instants, in TRADING DAYS.
+
+    Each trading session contributes the fraction of its RTH span that
+    falls inside [start, end]; weekends, holidays and overnight hours
+    contribute nothing. A TIME rule written as "exit after three trading
+    days" must not fire on Monday morning because a weekend passed (F19,
+    2026-12-11: wall-clock/86400 counted Saturday and Sunday as 2.0
+    trading days). Early-close sessions still count as one full day —
+    the PM's "day" is a session, not a minute count.
+    """
+    if end <= start:
+        return 0.0
+    s_et, e_et = to_et(start), to_et(end)
+    total = 0.0
+    cursor = s_et.date()
+    while cursor <= e_et.date():
+        bounds = session_bounds(cursor)
+        if bounds is not None:
+            open_dt, close_dt = bounds
+            lo, hi = max(open_dt, s_et), min(close_dt, e_et)
+            span = (close_dt - open_dt).total_seconds()
+            if hi > lo and span > 0:
+                total += (hi - lo).total_seconds() / span
+        cursor += timedelta(days=1)
+    return total
+
+
+def effective_cutoff_time(d: date, configured: time) -> time:
+    """The new-trade cutoff for a date, early-close aware (F20).
+
+    On a normal day this is the configured time. On an early-close day
+    the cutoff shifts earlier by the same margin it keeps before a
+    normal 16:00 close, so "15:35 against a 16:00 close" becomes "12:35
+    against a 13:00 close" instead of a cutoff 2h35m after the market
+    shut.
+    """
+    close = session_close_time(d)
+    if close == RTH_CLOSE:
+        return configured
+    margin = (datetime.combine(d, RTH_CLOSE)
+              - datetime.combine(d, configured))
+    return (datetime.combine(d, close) - margin).time()
 
 
 def minutes_since_open(dt: datetime) -> int | None:

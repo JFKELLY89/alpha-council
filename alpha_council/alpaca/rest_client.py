@@ -264,6 +264,36 @@ class AlpacaRestClient:
                 raise AlpacaDataUnavailable(r.status_code, url, r.text)
             raise AlpacaError(r.status_code, url, r.text)
 
+    async def market_calendar(self, start: Any = None, end: Any = None
+                              ) -> tuple[dict[Any, tuple[Any, Any]],
+                                         tuple[Any, Any]]:
+        """Exchange sessions from /v2/calendar (F20, 2026-12-11).
+
+        Returns ({date: (open_time, close_time)}, (start, end)) ready for
+        utils.time.set_market_calendar. The broker's calendar knows early
+        closes and holidays past the hardcoded 2026 sets; a date inside
+        the span but absent from the dict is a non-trading day.
+        """
+        from datetime import date as _date
+        from datetime import datetime as _dt
+        from datetime import timedelta as _td
+
+        start = start or (_date.today() - _td(days=7))
+        end = end or (_date.today() + _td(days=60))
+        rows = await self._get(f"{self.trade_base}/v2/calendar",
+                               {"start": start.isoformat(),
+                                "end": end.isoformat()})
+        days: dict[Any, tuple[Any, Any]] = {}
+        for row in rows if isinstance(rows, list) else []:
+            try:
+                d = _date.fromisoformat(str(row.get("date")))
+                open_t = _dt.strptime(str(row.get("open")), "%H:%M").time()
+                close_t = _dt.strptime(str(row.get("close")), "%H:%M").time()
+            except (TypeError, ValueError):
+                continue
+            days[d] = (open_t, close_t)
+        return days, (start, end)
+
     async def _backoff(self, attempt: int, explicit: float | None = None) -> None:
         if explicit is not None:
             await asyncio.sleep(min(explicit, self.backoff_max))

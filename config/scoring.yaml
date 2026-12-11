@@ -181,6 +181,11 @@ council_seats:
   # refused or the Red Team vetoed stays off the council for this long.
   # Infra failures and unfilled walks are NOT refusals and stay retryable.
   rejection_cooldown_hours: 4.0
+  # Options re-entry cooldown (2026-12-11): a symbol whose options trade
+  # CLOSED within this window is not re-counciled (CRWD re-entered 13
+  # minutes after its own stop; BMNR passed PM and Red Team 4.5h after
+  # one). The stock sleeve had this gate; the options track did not.
+  reentry_cooldown_hours: 24.0
 
 # ----------------------------------------------------------------------
 # market-implied priors (hackathon review idea #5, 2026-10-30)
@@ -500,6 +505,12 @@ schedule:
   tier_check_et: ["12:30", "14:15"]
   event_loop_seconds: 300
   position_monitor_seconds: 120
+  # F21 (2026-12-11): hard per-scan deadline and slow-scan warning. The
+  # Dec 1-4 degraded-pool episode ran 266-336-minute scans with every
+  # per-request timeout green; a slot that cannot finish inside the
+  # budget is sacrificed loudly instead.
+  scan_budget_seconds: 900
+  scan_warn_seconds: 420
   sec_poll_seconds: 90
   news_poll_seconds: 60
   lessons_et: "16:15"

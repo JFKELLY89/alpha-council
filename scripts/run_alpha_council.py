@@ -174,6 +174,32 @@ async def run(args: argparse.Namespace) -> int:
         # ---- data plane ---------------------------------------------
         rule("1. SERVICES")
         print(f"  account identity : {identity}")
+
+        # F20 (2026-12-11): broker exchange calendar - early closes and
+        # holidays beyond the hardcoded 2026 sets. Session logic (is_rth,
+        # cutoffs, close-confirmed rules, TIME clocks) consults it. A
+        # failed fetch degrades to the static sets, loudly.
+        from datetime import time as _time
+
+        from alpha_council.utils.time import set_market_calendar
+        try:
+            cal_days, cal_span = await api.market_calendar()
+            cal_count = set_market_calendar(cal_days, cal_span)
+            upcoming_early = sorted(
+                d for d, (_o, c) in cal_days.items()
+                if c != _time(16, 0) and d >= et_now().date())
+            say(f"  market calendar  : {cal_count} sessions "
+                f"({cal_span[0]}..{cal_span[1]}); next early close: "
+                f"{upcoming_early[0] if upcoming_early else 'none in range'}")
+            await db.log_event(
+                "INFO", "run_alpha_council", "CALENDAR_LOADED",
+                f"{cal_count} sessions {cal_span[0]}..{cal_span[1]}",
+                {"early_closes": [str(d) for d in upcoming_early]})
+        except Exception as exc:  # noqa: BLE001 - degrade to static sets
+            say(f"  market calendar  : UNAVAILABLE ({str(exc)[:80]}); "
+                "static 2026 sets in effect")
+            await db.log_event("WARN", "run_alpha_council",
+                               "CALENDAR_FALLBACK", str(exc)[:200])
         market = MarketDataService(api, db)
         catalog = AssetCatalog(api)
         screeners = ScreenerService(api, db)

@@ -24,6 +24,17 @@ hard:
   max_total_open_option_risk_pct: 10.0
   max_sector_open_risk_pct: 4.0
   max_concurrent_positions: 5
+  # F5 (2026-12-11): one options position per underlying. Six same-name
+  # re-entry/stacking attempts Dec 7-11 reached risk with only budget
+  # arithmetic in the way.
+  allow_same_symbol_stacking: false
+
+  # stop geometry (F10, 2026-12-11): PRICE/VWAP invalidation thresholds
+  # closer to spot than this are a noise detector, not a thesis test
+  # (evidence: 15 of 15 closes Dec 7-11 were stop-outs with 0.2-1.6%
+  # cushions on names with 2-5% intraday ranges). A rule already true at
+  # approval time is always rejected (RISK_STOP_BORN_BREACHED).
+  min_stop_distance_pct: 1.0
 
   # drawdown - failure of either returns HALT, not REJECT
   max_daily_drawdown_pct: 5.0
@@ -80,6 +91,9 @@ check_order:
   - {id: RISK_DAILY_DRAWDOWN,      on_fail: HALT}
   - {id: RISK_COMPETITION_DRAWDOWN, on_fail: HALT}
   - {id: RISK_DUPLICATE_ORDER,     on_fail: REJECT}
+  - {id: RISK_SYMBOL_STACKED,      on_fail: REJECT}
+  - {id: RISK_STOP_BORN_BREACHED,  on_fail: REJECT}
+  - {id: RISK_STOP_TOO_TIGHT,      on_fail: REJECT}
   - {id: RISK_QTY_ZERO,            on_fail: REJECT}
 
 # ----------------------------------------------------------------------
@@ -97,6 +111,19 @@ exits:
     # consecutive minutes"). One tick below VWAP is noise, not a thesis
     # failure.
     vwap_invalidation_confirm_minutes: 30
+    # F12 (2026-12-11): a PRICE rule the PM worded against the CLOSE
+    # ("closes below X", "daily close above Y") may only fire inside this
+    # many minutes of the session close, when price ~= close and an exit
+    # can still fill. 12 of 12 such rules had fired intraday on touch.
+    close_confirm_window_minutes: 15
+    # F18 (2026-12-11): patient exits (target / profit / time stop) do not
+    # trade into the opening auction...
+    avoid_open_minutes: 10
+    # ...and concede at most (1 - this) of the current adjusted mid per
+    # walk episode, waiting longer per rung. Unfilled retries next poll.
+    # Invalidation and premium stops keep the urgent walk unchanged.
+    patient_floor_pct_of_mid: 0.85
+    patient_step_wait_seconds: 60
   secondary:
     profit_target_pct_of_max: 0.55
     premium_stop_pct_of_entry: 0.45

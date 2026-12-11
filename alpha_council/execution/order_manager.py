@@ -131,7 +131,8 @@ def walk_prices(adjusted_mid: float, natural: float, buffer: float,
 
 
 def close_walk_prices(adjusted_mid: float, conservative: float,
-                      buffer: float, tick: float = 0.01) -> list[float]:
+                      buffer: float, tick: float = 0.01,
+                      floor_pct_of_mid: float | None = None) -> list[float]:
     """Closing credits: three CREDIT targets, monotonically DEcreasing.
 
     Mirror of walk_prices. Start near the adjusted-mid credit, concede
@@ -139,8 +140,18 @@ def close_walk_prices(adjusted_mid: float, conservative: float,
     at ask), never demand less than the greater of that floor and one tick.
     A closing order priced as an opening debit is a marketable order
     straight through the market and can fill at any credit at all.
+
+    F18 (2026-12-11): ``floor_pct_of_mid`` raises the floor for PATIENT
+    exits. The conservative cross is the right floor when the thesis has
+    failed and the position must go; for a target or time exit it hands
+    the market-maker whatever the morning spread happens to be (CAT:
+    anchored 10.54, floored 8.21, 76 seconds, -$210 vs the prior marks).
+    A patient walk concedes at most (1 - pct) of the current mid per
+    episode and simply retries next poll if unfilled.
     """
     floor = max(round(conservative, 2), tick)
+    if floor_pct_of_mid is not None:
+        floor = max(floor, round(floor_pct_of_mid * adjusted_mid, 2))
     mid = max(adjusted_mid, floor)
     ladder = [
         mid - 0.25 * (mid - floor) - buffer,
@@ -355,12 +366,16 @@ class OrderManager:
                                 fill_bias_buffer: float = 0.0,
                                 close_adjusted_mid: float | None = None,
                                 close_conservative: float | None = None,
+                                close_floor_pct_of_mid: float | None = None,
+                                step_wait_seconds: float | None = None,
                                 ) -> ExecutionOutcome:
         """Open: walk the debit UP toward natural, capped by risk.
         Close: walk the demanded credit DOWN toward the conservative exit.
 
         For closes, pass the CURRENT marks when available; entry-time
-        quotes are the fallback, not the preference.
+        quotes are the fallback, not the preference. A patient close (F18)
+        raises the concession floor via ``close_floor_pct_of_mid`` and
+        slows the rung cadence via ``step_wait_seconds``.
         """
         buffer = structure.staleness_buffer + max(0.0, fill_bias_buffer)
         if closing:
@@ -368,7 +383,18 @@ class OrderManager:
                    else structure.adjusted_mid_debit)
             conservative = (close_conservative if close_conservative is not None
                             else structure.long_leg.bid - structure.short_leg.ask)
-            prices = close_walk_prices(mid, conservative, buffer)
+            prices = close_walk_prices(mid, conservative, buffer,
+                                       floor_pct_of_mid=close_floor_pct_of_mid)
+            await self.db.log_event(
+                "INFO", "order_manager", "CLOSE_WALK_PLAN",
+                f"{structure.symbol}: credits {prices} "
+                f"(mid {mid:.2f}, cross floor {conservative:.2f}, "
+                f"{'patient' if close_floor_pct_of_mid else 'urgent'})",
+                {"decision_id": decision_id, "rungs": prices,
+                 "adjusted_mid": round(mid, 4),
+                 "conservative": round(conservative, 4),
+                 "floor_pct_of_mid": close_floor_pct_of_mid,
+                 "step_wait_seconds": step_wait_seconds})
         else:
             prices = walk_prices(
                 adjusted_mid=structure.adjusted_mid_debit,
@@ -377,11 +403,14 @@ class OrderManager:
                 max_allowed=max_allowed_debit,
             )
         return await self._run_walk(structure, decision_id, qty, prices,
-                                    revision=revision, closing=closing)
+                                    revision=revision, closing=closing,
+                                    wait_seconds=step_wait_seconds)
 
     async def _run_walk(self, structure: OptionStructure, decision_id: str,
                         qty: int, prices: list[float], revision: int,
-                        closing: bool) -> ExecutionOutcome:
+                        closing: bool,
+                        wait_seconds: float | None = None) -> ExecutionOutcome:
+        wait = wait_seconds if wait_seconds is not None else self.wait_seconds
         outcome = ExecutionOutcome(decision_id=decision_id, filled=False, qty=qty)
 
         for attempt, limit in enumerate(prices, start=1):
@@ -407,7 +436,7 @@ class OrderManager:
             outcome.adopted_existing = outcome.adopted_existing or receipt.adopted
 
             final = await self._await_terminal(receipt.alpaca_order_id,
-                                               self.wait_seconds)
+                                               wait)
             status = (final or {}).get("status", "unknown")
             step.status = status
 
