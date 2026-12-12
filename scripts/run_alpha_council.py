@@ -165,6 +165,13 @@ async def run(args: argparse.Namespace) -> int:
     async with Database(settings.database_path) as db, \
             AlpacaRestClient(settings, scoring) as api:
 
+        # Idempotent schema application at every boot (effectiveness batch,
+        # 2026-12-11): the DDL is all IF NOT EXISTS, so a pre-existing
+        # database gains any newly shipped table (analyst_prediction_scores
+        # was the first to need it) and an up-to-date one is untouched.
+        # Nothing else in startup created core tables on an existing DB.
+        await db.apply_schema()
+
         await ensure_config_version(db, config_version, scoring, risk_cfg,
                                     tier=1, note="autonomous session")
 
