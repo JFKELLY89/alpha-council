@@ -47,10 +47,23 @@ from alpha_council.orchestrator import (
     SessionSummary,
     TierManager,
 )
+from alpha_council.evolution.calibration import (
+    STATE_KEY as CALIBRATION_STATE_KEY,
+    calibration_cfg,
+    rolling_summary,
+    score_due,
+)
+from alpha_council.evolution.lessons import lessons_in_force
 from alpha_council.models.enums import DiscoverySource
+from alpha_council.quant.benchmark import compute_benchmark, sma_trend
 from alpha_council.quant.discovery import Injection
 from alpha_council.quant.scanner import FunnelScanner
 from alpha_council.risk.constitution import PortfolioState, sector_of
+from alpha_council.risk.governor import (
+    GovernorState,
+    assess_governor,
+    governor_cfg,
+)
 from alpha_council.utils.ids import candidate_id as make_candidate_id
 from alpha_council.utils.ids import scan_id as make_scan_id
 from alpha_council.utils.time import (
@@ -160,6 +173,11 @@ class TradingSession:
         self.cutoff_reached = False
         self.halted = False
         self._scan_lock = asyncio.Lock()
+        # Effectiveness batch (2026-12-11): one regime computation per ET
+        # date, and once-per-day logging latches for the loss governor.
+        self._regime: dict[str, Any] | None = None
+        self._regime_date: str | None = None
+        self._gov_logged: set[str] = set()
 
     # ---- guards ------------------------------------------------------
 
@@ -265,9 +283,91 @@ class TradingSession:
         used = int((row or {}).get("n") or 0)
         return max(0, cap - used)
 
+    async def _market_regime(self) -> dict[str, Any] | None:
+        """Deterministic market trend, computed once per ET date.
+
+        SPY's last COMPLETED daily close vs its 20-day SMA (completed =
+        dated before today, so a partial same-day bar never flips the
+        gate intraday). Unavailable data disables the gate for the day
+        rather than guessing (effectiveness batch, 2026-12-11).
+        """
+        today = to_et(utc_now()).date().isoformat()
+        if self._regime_date == today:
+            return self._regime
+        self._regime_date = today
+        self._regime = None
+        cfg = self.config.get("regime_gate", {})
+        if not bool(cfg.get("enabled", False)):
+            return None
+        window = int(cfg.get("sma_days", 20))
+        try:
+            bars = await self.orders.api.get_stock_bars(
+                ["SPY"], "1Day",
+                utc_now() - timedelta(days=window * 3), utc_now())
+            series = sorted((str(b.get("t", ""))[:10], float(b.get("c") or 0))
+                            for b in bars.get("SPY", []) if b.get("c"))
+            closes = [c for d, c in series if d < today]
+            self._regime = sma_trend(closes, window=window)
+            if self._regime is None:
+                await self.log("WARN", "REGIME_UNAVAILABLE",
+                               f"only {len(closes)} completed SPY closes; "
+                               "counter-regime gate inert today")
+            else:
+                await self.log("INFO", "REGIME_COMPUTED",
+                               f"SPY {self._regime['last_close']} vs "
+                               f"SMA{window} {self._regime['sma']} -> "
+                               f"{self._regime['trend']}", self._regime)
+        except Exception as exc:  # noqa: BLE001 - gate degrades to inert
+            await self.log("WARN", "REGIME_UNAVAILABLE",
+                           f"SPY bars failed ({exc})"[:160])
+        return self._regime
+
+    async def _options_governor(self, nav: float) -> GovernorState:
+        """The options sleeve's loss governor, assessed from its own
+        closed trades since the configured anchor. Never raises: an
+        unreadable ledger means NORMAL plus a warning, because a broken
+        brake must not become a broken desk."""
+        cfg = governor_cfg(self.risk_config)
+        try:
+            if not cfg.get("enabled", True):
+                return GovernorState(reason="governor disabled")
+            anchor = str(cfg.get("effective_from", "2026-12-12"))
+            rows = await self.db.fetchall(
+                "SELECT closed_at, realized_pnl FROM trade_journal "
+                "WHERE closed_at IS NOT NULL AND closed_at >= ? "
+                "ORDER BY closed_at ASC", (anchor,))
+            halt_flag = bool(await self.db.get_state(
+                "governor_halt_options", default=False))
+            state = assess_governor(
+                [(r["closed_at"], float(r["realized_pnl"] or 0))
+                 for r in rows], nav, cfg, halt_flag)
+            if state.tripped_halt and not halt_flag:
+                await self.db.set_state("governor_halt_options", True)
+                await self.log(
+                    "WARN", "GOVERNOR_HALT",
+                    f"options sleeve HALTED: {state.reason}; no new "
+                    "entries until the operator clears it "
+                    "(scripts/governor_clear.py)",
+                    {"consecutive_losses": state.consecutive_losses,
+                     "window_pnl": state.window_pnl})
+            latch = f"{to_et(utc_now()).date()}:{state.level}"
+            if state.level != "NORMAL" and latch not in self._gov_logged:
+                self._gov_logged.add(latch)
+                await self.log(
+                    "WARN", f"GOVERNOR_{state.level}",
+                    f"options loss governor {state.level}: {state.reason}",
+                    {"consecutive_losses": state.consecutive_losses,
+                     "window_pnl": state.window_pnl,
+                     "window_drawdown_pct": state.window_drawdown_pct})
+            return state
+        except Exception as exc:  # noqa: BLE001
+            await self.log("WARN", "GOVERNOR_FAILED", str(exc)[:200])
+            return GovernorState(reason="assessment failed; NORMAL assumed")
+
     async def _allocate_council_seats(
             self, finalists: Sequence[CandidateFeatures],
-            max_councils: int) -> list[CandidateFeatures]:
+            max_councils: int,
+            market_trend: str | None = None) -> list[CandidateFeatures]:
         """Choose which finalists get council seats, not just the top N.
 
         Two live 09-02 findings: nine seats went to symbols that had
@@ -284,11 +384,39 @@ class TradingSession:
         rescore = float(cfg.get("abstain_rescore_delta", 4.0))
         rejection_h = float(cfg.get("rejection_cooldown_hours", 4.0))
         reentry_h = float(cfg.get("reentry_cooldown_hours", 24.0))
+        # Effectiveness batch (2026-12-11): three cheap gates ahead of the
+        # LLM spend. EVENT-only (lifetime: MOMENTUM options -$5,851/96 vs
+        # EVENT -$3,986/74 - the catalyst-free majority bleeds hardest;
+        # skipped names still reach the stock sleeve), a score floor
+        # (Dec 7-11: a 78 floor keeps ~5-6 councils/day of the ~20 run),
+        # and no catalyst-free candidacy against the computed trend.
+        require_event = bool(cfg.get("options_require_event_track", False))
+        score_floor = float(cfg.get("min_council_score", 0.0))
+        regime_cfg = self.config.get("regime_gate", {})
+        regime_gated = bool(regime_cfg.get("counter_regime_requires_event",
+                                           False))
+        skipped_track = skipped_floor = skipped_regime = 0
         option_held = {p.symbol
                        for p in getattr(self.monitor, "tracked", []) or []}
 
         eligible: list[CandidateFeatures] = []
         for candidate in finalists:
+            track = str(candidate.track)
+            if require_event and track not in ("EVENT", "CALIBRATION"):
+                skipped_track += 1
+                continue
+            if (score_floor > 0 and track != "CALIBRATION"
+                    and candidate.final_opportunity_score < score_floor):
+                skipped_floor += 1
+                continue
+            if (regime_gated and track not in ("EVENT", "CALIBRATION")
+                    and market_trend in ("UP", "DOWN")):
+                direction = str(candidate.direction)
+                if ((market_trend == "UP" and direction == "BEARISH")
+                        or (market_trend == "DOWN"
+                            and direction == "BULLISH")):
+                    skipped_regime += 1
+                    continue
             # F5 (2026-12-11): a name with an OPEN options position does
             # not get another options council seat - the Constitution's
             # RISK_SYMBOL_STACKED would refuse it anyway; skipping here
@@ -373,6 +501,15 @@ class TradingSession:
                         "unchanged evidence; seat passes on")
                     continue
             eligible.append(candidate)
+
+        if skipped_track or skipped_floor or skipped_regime:
+            await self.log(
+                "INFO", "COUNCIL_SEAT_FILTERS",
+                f"{skipped_track} non-EVENT, {skipped_floor} below the "
+                f"{score_floor:.0f} score floor, {skipped_regime} "
+                "counter-regime: filtered before any council spend "
+                "(unseated finalists still reach the stock sleeve)",
+                {"market_trend": market_trend})
 
         seats = list(eligible[:max_councils])
         if cfg.get("reserve_event_seat", True) and seats:
@@ -526,6 +663,29 @@ class TradingSession:
                 await self.log("WARN", "OUTCOMES_BLOCK_FAILED",
                                str(exc)[:200])
 
+            # Effectiveness batch (2026-12-11): the desk's own lessons and
+            # its agents' measured calibration ride into every council;
+            # the computed trend gates counter-regime candidacies; the
+            # loss governor brakes entries after streaks. All fenced -
+            # a failure costs the section, never the scan.
+            lessons_block = None
+            try:
+                lessons_block = await lessons_in_force(self.db)
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "LESSONS_BLOCK_FAILED", str(exc)[:200])
+            calibration_block = None
+            try:
+                calibration_block = await self.db.get_state(
+                    CALIBRATION_STATE_KEY)
+                if not isinstance(calibration_block, dict):
+                    calibration_block = None
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "CALIBRATION_BLOCK_FAILED",
+                               str(exc)[:200])
+            regime = await self._market_regime()
+            market_trend = regime.get("trend") if regime else None
+            governor = await self._options_governor(portfolio.equity)
+
             allowed, reason = self.can_open()
             per_scan = int(
                 self.tiers.tier_config().get("max_councils_per_scan", 3))
@@ -535,10 +695,15 @@ class TradingSession:
                 await self.log("WARN", "COUNCIL_DAY_CAP",
                                "daily council cap reached; scan recorded, "
                                "no councils started")
+            if governor.blocks_entries:
+                # No options councils while halted: the Constitution would
+                # reject every one, and a rejected council still costs the
+                # full LLM spend. The stock sleeve runs its own governor.
+                max_councils = 0
 
             councils_started = 0
-            seats = await self._allocate_council_seats(result.final,
-                                                       max_councils)
+            seats = await self._allocate_council_seats(
+                result.final, max_councils, market_trend=market_trend)
             for candidate in seats:
                 structures = result.structures_for(candidate.symbol)
                 if not structures:
@@ -565,13 +730,19 @@ class TradingSession:
                     recent_outcomes=outcomes_block,
                     symbol_history=history,
                     market_prior=prior_map.get(candidate.symbol),
+                    lessons_in_force=lessons_block,
+                    analyst_calibration=calibration_block,
                     market_summary={
                         "tier": self.tiers.tier,
                         "underlying_price": spot,
+                        "market_trend": market_trend,
                         "note": ("underlying_price is the live spot at "
                                  "scan time; structure breakevens and "
                                  "strikes below are real, current levels "
-                                 "usable for invalidation rules."),
+                                 "usable for invalidation rules. "
+                                 "market_trend is SPY vs its 20-day SMA; "
+                                 "a counter-trend proposal without a "
+                                 "dated catalyst is refused at risk."),
                     },
                     scheduled_events=[],
                     session_briefing=self.session_briefing)
@@ -584,7 +755,10 @@ class TradingSession:
                     structures, builder, portfolio, self.summary.session_id,
                     equity_confidence=DataConfidence.HIGH,
                     option_confidence=DataConfidence.HIGH,
-                    rejections=rejections, execute=allowed)
+                    rejections=rejections, execute=allowed,
+                    risk_scale=governor.risk_scale,
+                    market_trend=market_trend,
+                    governor_halted=governor.blocks_entries)
 
                 self.summary.councils_run += 1
                 self.summary.outcomes.append(outcome)
@@ -612,7 +786,10 @@ class TradingSession:
                 try:
                     stock_opened = await self._express_stock_sleeve(
                         result, seats, raw_events, portfolio, prior_map,
-                        outcomes_block, rejections, allowed)
+                        outcomes_block, rejections, allowed,
+                        market_trend=market_trend,
+                        lessons_block=lessons_block,
+                        calibration_block=calibration_block)
                     if stock_opened:
                         await self.log("INFO", "STOCK_SLEEVE_OPENED",
                                        f"{stock_opened} share position(s) "
@@ -639,7 +816,10 @@ class TradingSession:
                                     prior_map: dict[str, Any],
                                     outcomes_block: dict[str, Any] | None,
                                     rejections: RejectionLog,
-                                    allowed: bool) -> int:
+                                    allowed: bool,
+                                    market_trend: str | None = None,
+                                    lessons_block: dict[str, Any] | None = None,
+                                    calibration_block: dict[str, Any] | None = None) -> int:
         """Offer unheard finalists to the stock sleeve's equity councils."""
         seated = {c.symbol for c in seats}
         option_held = {p.symbol for p in self.monitor.tracked}
@@ -674,14 +854,18 @@ class TradingSession:
                 market_summary={
                     "tier": self.tiers.tier,
                     "underlying_price": spot,
+                    "market_trend": market_trend,
                     "note": ("underlying_price is the live spot; your "
-                             "PRICE stop must sit 1-12% below it."),
+                             "PRICE stop must sit 1.5-12% below it. "
+                             "market_trend is SPY vs its 20-day SMA."),
                 },
                 scheduled_events=[],
                 session_briefing=self.session_briefing,
                 recent_outcomes=outcomes_block,
                 symbol_history=history,
-                market_prior=prior_map.get(candidate.symbol))
+                market_prior=prior_map.get(candidate.symbol),
+                lessons_in_force=lessons_block,
+                analyst_calibration=calibration_block)
 
         # Sizing runs against WHOLE-account equity: the sleeve owns 30% of
         # the account, not 30% of the options desk's NAV.
@@ -689,7 +873,8 @@ class TradingSession:
         return await self.sleeves.stock.consider(
             leftovers, result.candidate_ids, equity, stock_builder,
             self.summary.session_id, self.tiers.config_version,
-            rejections=rejections, execute=allowed and not self.dry_run)
+            rejections=rejections, execute=allowed and not self.dry_run,
+            market_trend=market_trend)
 
     def _inject_offcore_news(self, universe_symbols: Sequence[str],
                              intel: dict[str, IntelSummary],
@@ -899,6 +1084,62 @@ class TradingSession:
                 await self.log("WARN", "PRIORS_POST_CLOSE_FAILED",
                                str(exc)[:200])
 
+        # Analyst calibration (effectiveness batch, 2026-12-11): score
+        # every matured bull/bear/PM prediction against realized forward
+        # closes, then publish the rolling record for tomorrow's councils.
+        # Measurement only; fenced.
+        cal_cfg = calibration_cfg(self.config)
+        if bool(cal_cfg.get("enabled", True)):
+            try:
+                counts = await score_due(self.db, self.orders.api, cal_cfg)
+                summary_block = await rolling_summary(self.db, cal_cfg)
+                if summary_block is not None:
+                    await self.db.set_state(CALIBRATION_STATE_KEY,
+                                            summary_block)
+                await self.log(
+                    "INFO", "ANALYST_CALIBRATION",
+                    f"{counts.get('scored', 0)} prediction(s) scored, "
+                    f"{counts.get('pending', 0)} not yet matured",
+                    {k: v for k, v in (summary_block or {}).items()
+                     if k not in ("note",)})
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "ANALYST_CALIBRATION_FAILED",
+                               str(exc)[:200])
+
+        # Benchmark line (effectiveness batch, 2026-12-11): the desk
+        # states its own alpha each night instead of leaving the SPY
+        # comparison to the weekly review. Baseline seeds once and holds.
+        bench_cfg = self.config.get("benchmark", {})
+        if bool(bench_cfg.get("enabled", False)):
+            try:
+                symbols = [str(s).upper()
+                           for s in bench_cfg.get("symbols", ["SPY", "QQQ"])]
+                equity = self._account_equity
+                if equity <= 0:
+                    account = await self.orders.api.get_account()
+                    equity = float(account.get("equity", 0) or 0)
+                bars = await self.orders.api.get_stock_bars(
+                    symbols, "1Day", utc_now() - timedelta(days=12),
+                    utc_now())
+                latest = {s: float(rows[-1].get("c") or 0)
+                          for s, rows in (bars or {}).items() if rows}
+                baseline = await self.db.get_state("benchmark_baseline")
+                if not isinstance(baseline, dict):
+                    baseline = {"date": to_et(utc_now()).date().isoformat(),
+                                "equity": round(equity, 2),
+                                **{s: latest.get(s) for s in symbols}}
+                    await self.db.set_state("benchmark_baseline", baseline)
+                    await self.log("INFO", "BENCHMARK_BASELINE_SET",
+                                   "benchmark baseline seeded", baseline)
+                report = compute_benchmark(equity, baseline, latest)
+                if report is not None:
+                    await self.log("INFO", "BENCHMARK_REPORT",
+                                   f"desk {report['desk_return_pct']:+.2f}% "
+                                   "vs benchmarks since "
+                                   f"{report.get('since')}", report)
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "BENCHMARK_FAILED", str(exc)[:200])
+
         # v2.5 §21: lessons -> at most one challenger proposal -> shadow
         # evaluation -> deterministic performance -> promotion
         # recommendation. Non-load-bearing: every step is fenced inside
@@ -1060,15 +1301,18 @@ class TradingSession:
         # new trade against zero and concentration never accumulated.
         sector_map = self.risk_config.get("sectors", {})
         sector_risk: dict[str, float] = {}
+        sector_counts: dict[str, int] = {}
         for r in open_rows:
             sector = sector_of(str(r.get("symbol") or ""), sector_map)
             dollars = float(r["entry_debit"] or 0) * 100 * int(r["qty"] or 0)
             sector_risk[sector] = sector_risk.get(sector, 0.0) + dollars
+            sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
         return PortfolioState(
             equity=equity, day_start_equity=day_start, peak_equity=peak,
             open_risk_dollars=open_risk,
             sector_risk_dollars=sector_risk,
+            sector_position_counts=sector_counts,
             open_position_count=len(open_rows),
             open_decision_ids={r["decision_id"] for r in open_rows},
             open_symbols={str(r.get("symbol") or "") for r in open_rows

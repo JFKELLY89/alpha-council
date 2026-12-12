@@ -1411,11 +1411,21 @@ def test_stock_exit_target_fires_immediately():
 def test_stock_exit_time_stop_uses_the_horizon_multiple():
     from alpha_council.sleeves.stock_sleeve import evaluate_stock_exit
 
-    position = _stock_position(opened_at=NOW - timedelta(days=8))
+    # Effectiveness batch (2026-12-11): the horizon is TRADING days now.
+    # 12 calendar days back from Tue Sep 1 spans ~8.4 sessions >= 5 x 1.5;
+    # 8 calendar days (~4.4 sessions, two weekends) must HOLD where the
+    # old wall-clock arithmetic fired.
+    position = _stock_position(opened_at=NOW - timedelta(days=12))
     reason, _ = evaluate_stock_exit(position, 205.0, NOW,
                                     stop_confirm_minutes=10,
                                     horizon_multiple=1.5)
-    assert reason == "TIME_STOP"                 # 8d >= 5d x 1.5
+    assert reason == "TIME_STOP"                 # ~8.4 sessions >= 7.5
+
+    held = _stock_position(opened_at=NOW - timedelta(days=8))
+    reason, _ = evaluate_stock_exit(held, 205.0, NOW,
+                                    stop_confirm_minutes=10,
+                                    horizon_multiple=1.5)
+    assert reason is None                        # weekends no longer age it
 
 
 def test_stock_stop_needs_a_confirmed_breach():

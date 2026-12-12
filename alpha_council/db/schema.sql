@@ -831,6 +831,30 @@ CREATE TABLE IF NOT EXISTS prior_scores (
 );
 
 -- ----------------------------------------------------------------------
+-- per-analyst directional calibration (effectiveness batch, 2026-12-11)
+-- One row per matured bull/bear/PM run, Brier-scored against the
+-- symbol's realized horizon-day forward close (evolution/calibration.py).
+-- ----------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS analyst_prediction_scores (
+    run_id          TEXT PRIMARY KEY REFERENCES agent_runs(run_id),
+    decision_id     TEXT,
+    agent_name      TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    predicted_at    TEXT NOT NULL,
+    horizon_days    INTEGER NOT NULL,
+    p_up            REAL NOT NULL,
+    base_close      REAL NOT NULL,
+    realized_close  REAL NOT NULL,
+    realized_return REAL NOT NULL,
+    outcome_up      INTEGER NOT NULL CHECK(outcome_up IN (0,1)),
+    brier           REAL NOT NULL,
+    scored_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_aps_agent
+    ON analyst_prediction_scores(agent_name, scored_at);
+
+-- ----------------------------------------------------------------------
 -- capital sleeves (operator rebalance, 2026-10-30)
 -- Definitions mirror alpha_council/sleeves/accounting.py SLEEVES_DDL,
 -- applied idempotently at startup for pre-existing databases.

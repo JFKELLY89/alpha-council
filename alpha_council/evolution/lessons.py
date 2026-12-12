@@ -410,3 +410,56 @@ def format_lessons(lessons: LessonSet) -> str:
                      "a change. Nothing in the configuration should move on "
                      "this evidence.")
     return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
+# lessons in force (effectiveness batch, 2026-12-11)
+#
+# The generator above wrote 60+ lesson sets and nothing ever read one
+# back: the PM proposed every trade with zero knowledge of the desk's own
+# nightly findings, and the SELECTION lesson ("the marginal approved
+# trade is the losing trade") was followed the next morning by more
+# marginal approvals. This is the consuming side: the recent
+# change-recommending lessons, deduplicated by type, shaped for an
+# evidence package section.
+# ----------------------------------------------------------------------
+
+async def lessons_in_force(db: Database, max_items: int = 5,
+                           lookback_days: int = 14) -> dict[str, Any] | None:
+    """The newest MEDIUM/HIGH-confidence lesson per type that recommends
+    a change, within the lookback. None when there are none (ship no
+    section rather than an empty one)."""
+    cutoff = (utc_now() - timedelta(days=lookback_days)).isoformat()
+    rows = await db.fetchall(
+        "SELECT lesson_type, observation, explanation_hypothesis, "
+        "confidence, sample_size, created_at FROM strategy_lessons "
+        "WHERE recommends_change = 1 AND confidence IN ('MEDIUM','HIGH') "
+        "AND created_at >= ? ORDER BY created_at DESC", (cutoff,))
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        kind = str(r["lesson_type"])
+        if kind in seen:
+            continue
+        seen.add(kind)
+        items.append({
+            "type": kind,
+            "confidence": r["confidence"],
+            "sample_size": r["sample_size"],
+            "as_of": str(r["created_at"])[:10],
+            "observation": str(r["observation"])[:240],
+            "hypothesis": str(r["explanation_hypothesis"])[:200],
+        })
+        if len(items) >= max_items:
+            break
+    if not items:
+        return None
+    return {
+        "note": ("The desk's own nightly post-trade lessons, generated "
+                 "from its realized outcomes (newest per type, change-"
+                 "recommending only). Treat them as prior evidence about "
+                 "this desk's failure modes: a proposal that repeats a "
+                 "described pattern must say explicitly why this time "
+                 "differs, or abstain."),
+        "lessons": items,
+    }

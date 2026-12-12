@@ -155,6 +155,35 @@ class ChampionRegistry:
             "SELECT COUNT(*) AS n FROM strategy_versions")
         return f"alpha_v2_5_c{int((row or {}).get('n') or 0) + 1}"
 
+    async def retire_challenger(self, strategy_id: str, reason: str) -> bool:
+        """Retire a shadowing challenger that has had its fair hearing.
+
+        Effectiveness batch (2026-12-11): alpha_v2_5_c2 sat in the shadow
+        slot failing the same three promotion rules night after night,
+        and because store_challenger refuses while one is active, the
+        single hypothesis slot was permanently occupied by a proven
+        loser. Retirement is the evolution loop's only way to try a new
+        idea. It never touches the champion and never promotes anything.
+        """
+        row = await self.db.fetchone(
+            "SELECT strategy_id FROM strategy_versions WHERE strategy_id=? "
+            "AND status='CHALLENGER'", (strategy_id,))
+        if not row:
+            return False
+        stamp = iso_utc()
+        await self.db.execute(
+            "UPDATE strategy_versions SET status='RETIRED', retired_at=? "
+            "WHERE strategy_id=? AND status='CHALLENGER'",
+            (stamp, strategy_id))
+        await self.db.execute(
+            "UPDATE challenger_proposals SET status='RETIRED' "
+            "WHERE challenger_id=?", (strategy_id,))
+        await self.db.log_event(
+            "WARN", "champion", "CHALLENGER_RETIRED",
+            f"{strategy_id} retired: {reason[:160]}; the shadow slot is "
+            "open for a fresh hypothesis")
+        return True
+
     # ---- promotion (operator-gated; never scheduled) -----------------
 
     async def promote(self, challenger_id: str,

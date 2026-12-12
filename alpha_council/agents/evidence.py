@@ -147,7 +147,9 @@ class EvidenceBuilder:
                  session_briefing: str | None = None,
                  recent_outcomes: dict[str, Any] | None = None,
                  symbol_history: dict[str, Any] | None = None,
-                 market_prior: dict[str, Any] | None = None):
+                 market_prior: dict[str, Any] | None = None,
+                 lessons_in_force: dict[str, Any] | None = None,
+                 analyst_calibration: dict[str, Any] | None = None):
         self.c = candidate
         self.events = list(intel_events)
         self.structures = list(structures)
@@ -158,6 +160,11 @@ class EvidenceBuilder:
         self.outcomes = recent_outcomes or {}
         self.symbol_history = symbol_history or {}
         self.market_prior = market_prior or {}
+        # Effectiveness batch (2026-12-11): the desk's own nightly lessons
+        # and its agents' measured calibration, closing the loop the
+        # generator side left open.
+        self.lessons = lessons_in_force or {}
+        self.calibration = analyst_calibration or {}
 
     # ---- shared sections ------------------------------------------
 
@@ -242,6 +249,15 @@ class EvidenceBuilder:
         if self.symbol_history and role in ("PM", "RED_TEAM", "REVISION"):
             s["symbol_session_history"] = self.symbol_history
 
+        # Effectiveness batch (2026-12-11): the nightly lesson generator
+        # ran for weeks with no consumer; the PM now reads its own desk's
+        # change-recommending lessons, and both deciders see the measured
+        # calibration of the analysts they are weighing.
+        if self.lessons and role in ("PM", "RED_TEAM", "REVISION"):
+            s["lessons_in_force"] = self.lessons
+        if self.calibration and role in ("PM", "RED_TEAM", "REVISION"):
+            s["analyst_calibration"] = self.calibration
+
         # Idea #5: the option market's own implied distribution for this
         # underlying, usability-gated upstream and Brier-scored nightly.
         if self.market_prior and role in ("BULL", "BEAR", "CATALYST", "PM",
@@ -301,7 +317,8 @@ class EvidenceBuilder:
         Never drops candidate_features, the data caveat, or the option
         structures: those are what the agent is being asked about.
         """
-        order = ["session_briefing", "recent_outcomes",
+        order = ["session_briefing", "analyst_calibration",
+                 "lessons_in_force", "recent_outcomes",
                  "symbol_session_history", "market_implied_prior",
                  "market_summary", "scheduled_event_risk",
                  "intelligence_events", "analyst_assessments"]

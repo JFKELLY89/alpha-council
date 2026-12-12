@@ -318,7 +318,8 @@ async def run(args: argparse.Namespace) -> int:
         # Capital sleeves (2026-10-30): 30% ETF beta, 30% council-driven
         # stock sleeve, options desk unchanged against its own NAV.
         sleeves = SleeveManager(orders, market, db, scoring,
-                                council=council, journal=journal)
+                                council=council, journal=journal,
+                                risk_cfg=risk_cfg)
         await sleeves.ensure_schema()
         await rhetoric.ensure_schema(db)
         if sleeves.enabled:

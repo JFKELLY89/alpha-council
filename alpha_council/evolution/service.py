@@ -110,6 +110,28 @@ class EvolutionService:
                     evolution_cfg=self.config.get("alpha_evolution", {}))
                 await promo.persist(self.db, rec)
                 summary["promotion"] = rec.recommendation
+
+                # Effectiveness batch (2026-12-11): a challenger that
+                # loses to the champion with sufficient evidence for N
+                # consecutive nights is retired, freeing the single
+                # shadow slot for a fresh hypothesis. Promotion stays
+                # operator-gated; retirement only ever ends a losing
+                # experiment.
+                retire_after = int(self.config.get("alpha_evolution", {})
+                                   .get("challenger_retirement_consecutive_"
+                                        "keeps", 5))
+                if (retire_after > 0
+                        and rec.recommendation == "KEEP_CHAMPION"):
+                    streak = await promo.keep_champion_streak(
+                        self.db, challenger["strategy_id"])
+                    if streak >= retire_after:
+                        retired = await self.registry.retire_challenger(
+                            challenger["strategy_id"],
+                            f"{streak} consecutive KEEP_CHAMPION nights "
+                            "with sufficient evidence")
+                        if retired:
+                            summary["challenger_retired"] = (
+                                challenger["strategy_id"])
             except Exception as exc:  # noqa: BLE001
                 await self._log("WARN", "EVOLUTION_SCORING_FAILED",
                                 str(exc)[:200])

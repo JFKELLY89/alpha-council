@@ -41,10 +41,16 @@ from alpha_council.db.engine import Database
 from alpha_council.models.candidate import CandidateFeatures
 from alpha_council.models.enums import DecisionState, Direction, GateStage, Verdict
 from alpha_council.models.trading import InvalidationRule, PortfolioProposal, RedTeamReview
+from alpha_council.risk.governor import assess_governor, governor_cfg
 from alpha_council.sleeves.accounting import read_accounting, record_snapshots
 from alpha_council.sleeves.equity_exec import submit_marketable
 from alpha_council.utils.ids import new_uuid
-from alpha_council.utils.time import is_rth, iso_utc, utc_now
+from alpha_council.utils.time import (
+    is_rth,
+    iso_utc,
+    trading_days_elapsed,
+    utc_now,
+)
 
 
 # ----------------------------------------------------------------------
@@ -114,11 +120,15 @@ def evaluate_stock_exit(position: StockPosition, price: float,
         return ("UNDERLYING_TARGET",
                 f"{price:.2f} reached target {position.target_price:.2f}")
 
-    held_days = (now - position.opened_at).total_seconds() / 86400.0
+    # Trading days, not wall-clock (F19's sibling, 2026-12-11): the
+    # options monitor was fixed on Dec 11 and this sleeve kept counting
+    # Saturday and Sunday as holding time - a Friday entry with a 5-day
+    # horizon lost 2 of its 7.5 wall-clock days to the weekend.
+    held_days = trading_days_elapsed(position.opened_at, now)
     if held_days >= position.horizon_days * horizon_multiple:
         return ("TIME_STOP",
-                f"held {held_days:.1f}d vs {position.horizon_days}d horizon "
-                f"x{horizon_multiple}")
+                f"held {held_days:.1f} trading day(s) vs "
+                f"{position.horizon_days}d horizon x{horizon_multiple}")
 
     if price <= position.stop_price:
         since = position.breach_since or now
@@ -139,8 +149,10 @@ def evaluate_stock_exit(position: StockPosition, price: float,
 
 class StockSleeve:
     def __init__(self, council: Council | None, orders: Any, market: Any,
-                 journal: Any, db: Database, scoring: dict[str, Any]):
+                 journal: Any, db: Database, scoring: dict[str, Any],
+                 governor: dict[str, Any] | None = None):
         cfg = scoring.get("sleeves", {}).get("stock", {})
+        self.governor_block = governor or {}
         self.council = council
         self.orders = orders
         self.market = market
@@ -203,11 +215,43 @@ class StockSleeve:
 
     # ---- expression --------------------------------------------------
 
+    async def _governor(self, equity: float) -> Any:
+        """The sleeve's own loss governor (effectiveness batch,
+        2026-12-11), assessed from sleeve_trades since the anchor. The
+        drawdown denominator is the sleeve's capital base. Never raises."""
+        cfg = governor_cfg({"governor": self.governor_block})
+        try:
+            anchor = str(cfg.get("effective_from", "2026-12-12"))
+            rows = await self.db.fetchall(
+                "SELECT closed_at, realized_pnl FROM sleeve_trades "
+                "WHERE status='CLOSED' AND closed_at IS NOT NULL "
+                "AND closed_at >= ? ORDER BY closed_at ASC", (anchor,))
+            halt_flag = bool(await self.db.get_state(
+                "governor_halt_stock", default=False))
+            nav = self.target_pct / 100.0 * max(equity, 1.0)
+            state = assess_governor(
+                [(r["closed_at"], float(r["realized_pnl"] or 0))
+                 for r in rows], nav, cfg, halt_flag)
+            if state.tripped_halt and not halt_flag:
+                await self.db.set_state("governor_halt_stock", True)
+                await self.db.log_event(
+                    "WARN", "stock_sleeve", "GOVERNOR_HALT",
+                    f"stock sleeve HALTED: {state.reason}; no new entries "
+                    "until the operator clears it "
+                    "(scripts/governor_clear.py)")
+            return state
+        except Exception as exc:  # noqa: BLE001
+            await self.db.log_event("WARN", "stock_sleeve",
+                                    "GOVERNOR_FAILED", str(exc)[:200])
+            from alpha_council.risk.governor import GovernorState
+            return GovernorState(reason="assessment failed; NORMAL assumed")
+
     async def consider(self, candidates: Sequence[CandidateFeatures],
                        candidate_ids: dict[str, str], equity: float,
                        builder_factory: Any, session_id: str,
                        config_version: str, rejections: Any = None,
-                       execute: bool = True) -> int:
+                       execute: bool = True,
+                       market_trend: str | None = None) -> int:
         """Run equity councils for up to councils_per_scan candidates.
 
         ``candidates`` must already exclude symbols seated at options
@@ -217,14 +261,29 @@ class StockSleeve:
         """
         if not (self.enabled and self.council is not None):
             return 0
+
+        governor = await self._governor(equity)
+        if governor.blocks_entries:
+            await self.db.log_event(
+                "WARN", "stock_sleeve", "STOCK_GOVERNOR_HALTED",
+                f"no new stock entries: {governor.reason}")
+            return 0
+
         opened = 0
         current_mv = await self.current_notional()
         headroom = self.target_pct / 100.0 * equity - current_mv
+
+        seats_cfg = self.config.get("council_seats", {})
+        score_floor = float(seats_cfg.get("min_council_score", 0.0))
+        regime_gated = bool(self.config.get("regime_gate", {})
+                            .get("counter_regime_requires_event", False))
 
         councils = 0
         skipped_held = 0
         skipped_direction = 0
         skipped_cooldown = 0
+        skipped_floor = 0
+        skipped_regime = 0
         stopped = "exhausted"  # looked at every candidate offered
         for candidate in candidates:
             if opened >= self.councils_per_scan:
@@ -243,6 +302,18 @@ class StockSleeve:
             if self.long_only and candidate.direction is not Direction.BULLISH:
                 skipped_direction += 1
                 continue
+            # Effectiveness batch (2026-12-11): the same council-economy
+            # score floor the options seats apply, and no catalyst-free
+            # longs into a computed down-trend (long-only means a DOWN
+            # trend is the only counter-regime case here).
+            if (score_floor > 0 and str(candidate.track) != "CALIBRATION"
+                    and candidate.final_opportunity_score < score_floor):
+                skipped_floor += 1
+                continue
+            if (regime_gated and market_trend == "DOWN"
+                    and str(candidate.track) not in ("EVENT", "CALIBRATION")):
+                skipped_regime += 1
+                continue
             if await self._abstained_recently(candidate):
                 skipped_cooldown += 1
                 await self.db.log_event(
@@ -256,7 +327,8 @@ class StockSleeve:
             filled_notional = await self._equity_council(
                 candidate, candidate_ids.get(candidate.symbol, ""),
                 builder, session_id, config_version,
-                equity, headroom, rejections, execute)
+                equity, headroom, rejections, execute,
+                risk_scale=governor.risk_scale)
             if filled_notional:
                 opened += 1
                 headroom -= filled_notional
@@ -267,9 +339,13 @@ class StockSleeve:
             "INFO", "stock_sleeve", "STOCK_SLEEVE_SCAN",
             f"offered {len(candidates)}: {skipped_direction} non-bullish, "
             f"{skipped_held} excluded/held, {skipped_cooldown} cooldown, "
-            f"{councils} council(s), {opened} opened ({stopped})",
+            f"{skipped_floor} below score floor, {skipped_regime} "
+            f"counter-regime, {councils} council(s), {opened} opened "
+            f"({stopped})",
             {"headroom_left": round(headroom, 2),
-             "sizing_equity": round(equity, 2)})
+             "sizing_equity": round(equity, 2),
+             "governor": governor.level,
+             "market_trend": market_trend})
         return opened
 
     async def _abstained_recently(self, candidate: CandidateFeatures) -> bool:
@@ -306,7 +382,8 @@ class StockSleeve:
                               candidate_id: str, builder: Any,
                               session_id: str, config_version: str,
                               equity: float, headroom: float,
-                              rejections: Any, execute: bool) -> float:
+                              rejections: Any, execute: bool,
+                              risk_scale: float = 1.0) -> float:
         """One candidate through analysts -> PM -> Red Team -> shares.
 
         Returns the filled notional (0.0 on any refusal), so the caller
@@ -400,6 +477,13 @@ class StockSleeve:
         if review.verdict is Verdict.MODIFY:
             # The brake is applied directly; no revision round for shares.
             risk_pct = min(risk_pct, review.recommended_max_risk_pct)
+        if risk_scale < 1.0:
+            # Loss governor at HALF (effectiveness batch, 2026-12-11).
+            risk_pct *= risk_scale
+            await self.db.log_event(
+                "INFO", "stock_sleeve", "STOCK_GOVERNOR_HALVED",
+                f"{candidate.symbol}: risk sized x{risk_scale:.2f} by the "
+                f"loss governor -> {risk_pct:.3f}%")
 
         # Deterministic expression gates: stop, size, caps.
         snaps = await self.market.snapshots([candidate.symbol])

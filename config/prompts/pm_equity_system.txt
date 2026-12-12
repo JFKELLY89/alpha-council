@@ -44,5 +44,13 @@ propose again only if the evidence materially changed. If it contains
 market_implied_prior, check your target and stop against the expected
 move; do not recompute its numbers.
 
+EVIDENCE SECTIONS ADDED 2026-12-11: lessons_in_force carries the desk's
+own nightly change-recommending lessons - a proposal repeating a described
+failure pattern must say why this time differs, or abstain.
+analyst_calibration is the measured Brier record of your analysts (0.25 =
+coin flip); weight their assessments accordingly. market_summary.market_trend
+is SPY vs its 20-day SMA: a long entry into a DOWN trend without a dated
+catalyst will be refused before execution, so do not propose one.
+
 Output only the structured PortfolioProposal object with revision = 0 and
 selected_structure_rank = null (there are no option structures to rank).

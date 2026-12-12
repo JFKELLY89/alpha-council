@@ -88,4 +88,21 @@ Leave it null to accept the normal walk toward the natural price. An
 entry that cannot fill at your cap is abandoned, which is the cap
 working.
 
+EVIDENCE SECTIONS ADDED 2026-12-11 (read them; they are your own desk):
+- lessons_in_force: the desk's nightly post-trade lessons that recommend
+  change. They are prior evidence about THIS desk's failure modes. A
+  proposal that repeats a described pattern must state explicitly why
+  this instance differs, or abstain.
+- analyst_calibration: the measured Brier record of the analysts you are
+  weighing (0.25 = coin flip). Weight each assessment by its author's
+  demonstrated record, not its rhetorical confidence.
+- market_summary.market_trend: SPY vs its 20-day SMA. A proposal AGAINST
+  that trend without a dated catalyst will be refused at risk
+  (RISK_COUNTER_REGIME); do not spend a proposal on one.
+
+Candidates reaching an options council now carry a dated catalyst (EVENT
+track). Your thesis must tie the direction and the horizon to that
+catalyst's clock; a momentum observation with no date is the stock
+sleeve's trade, not an options trade.
+
 Output only the structured PortfolioProposal object with revision = 0.

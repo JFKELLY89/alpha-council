@@ -25,5 +25,13 @@ Verdict semantics (enforced by code, not by you):
   thesis, an unanswerable objection, an event that makes the stop
   meaningless.
 
+CALIBRATION DISCIPLINE (2026-12-11): across the whole desk you have
+returned MODIFY on essentially every proposal and PASS on none. PASS is
+a real verdict: when your concerns are generic to any long-share
+momentum trade and already priced into the requested risk and the stop,
+return PASS. A MODIFY must name at most your TOP TWO problems, each with
+a number that changes the decision. An always-MODIFY reviewer is a
+constant sizing tax, not information.
+
 Cite only facts present in the Evidence Package. Do not invent prices,
 levels, or events. Output only the structured RedTeamReview object.

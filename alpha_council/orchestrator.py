@@ -244,6 +244,8 @@ class Orchestrator:
         option_confidence: DataConfidence = DataConfidence.HIGH,
         rejections: RejectionLog | None = None,
         execute: bool = True, now: datetime | None = None,
+        risk_scale: float = 1.0, market_trend: str | None = None,
+        governor_halted: bool = False,
     ) -> DecisionOutcome:
         now = now or utc_now()
         decision_id = make_decision_id()
@@ -350,6 +352,11 @@ class Orchestrator:
             # F10: the Constitution tests stop geometry against spot.
             invalidation_rules=(council.final_proposal.invalidation
                                 if council.final_proposal else []),
+            # Effectiveness batch (2026-12-11): the loss governor's brake
+            # and the computed market trend ride into every evaluation.
+            risk_scale=risk_scale,
+            market_trend=market_trend,
+            governor_halted=governor_halted,
         )
         evaluation = self.constitution.evaluate(
             request, portfolio, tier=self.tiers.tier,

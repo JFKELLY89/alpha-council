@@ -34,7 +34,21 @@ hard:
   # (evidence: 15 of 15 closes Dec 7-11 were stop-outs with 0.2-1.6%
   # cushions on names with 2-5% intraday ranges). A rule already true at
   # approval time is always rejected (RISK_STOP_BORN_BREACHED).
-  min_stop_distance_pct: 1.0
+  # Raised 1.0 -> 1.5 on the operator's word (effectiveness batch,
+  # 2026-12-11): the week's stops died at up to 1.6% cushions, so the
+  # 1.0 compromise floor still admitted the whole exhibit class.
+  min_stop_distance_pct: 1.5
+  # R-A payoff-geometry floor (effectiveness batch, 2026-12-11; the
+  # Oct-21 hackathon gate, finally implemented): the favorable move a
+  # spread needs to reach breakeven may not exceed this multiple of the
+  # binding stop cushion. Needing +3% to break even while exiting at -1%
+  # is 3:1 against before theta. 0 disables.
+  max_breakeven_to_stop_ratio: 2.0
+  # Per-sector open-position COUNT cap (effectiveness batch, 2026-12-11).
+  # The 4% sector cap is dollars; Dec 10 stacked four correlated
+  # same-direction names under it (TSLA, META, CRWV, SPCX) and lost on
+  # all four in one session. 0 disables.
+  max_positions_per_sector: 2
 
   # drawdown - failure of either returns HALT, not REJECT
   max_daily_drawdown_pct: 5.0
@@ -71,6 +85,23 @@ quality:
   min_qty: 1
 
 # ----------------------------------------------------------------------
+# loss governor (effectiveness batch, 2026-12-11)
+# The desk closed 15 consecutive losing options trades (-$2,202, Dec
+# 7-11) at full size because no gate anywhere read OUTCOMES. Per sleeve
+# (options via trade_journal, stock via sleeve_trades), counted from
+# effective_from so each code era arms its own brake: losses booked by
+# the pre-fix process do not halt the fixed one. Exits are never gated.
+# Clearing a halt is the operator's: scripts/governor_clear.py.
+# ----------------------------------------------------------------------
+governor:
+  enabled: true
+  effective_from: "2026-12-12"
+  consecutive_loss_half: 5        # streak >= this -> size at half
+  consecutive_loss_halt: 8        # streak >= this -> no new entries
+  drawdown_window_sessions: 5     # rolling realized-P&L window...
+  drawdown_half_pct: 2.0          # ...>= this % of sleeve NAV -> half
+
+# ----------------------------------------------------------------------
 # hard check evaluation order (spec Section 16.2)
 # Codified here so tests and the dashboard read the same list.
 # ----------------------------------------------------------------------
@@ -92,8 +123,14 @@ check_order:
   - {id: RISK_COMPETITION_DRAWDOWN, on_fail: HALT}
   - {id: RISK_DUPLICATE_ORDER,     on_fail: REJECT}
   - {id: RISK_SYMBOL_STACKED,      on_fail: REJECT}
+  - {id: RISK_SECTOR_CROWDED,      on_fail: REJECT}
   - {id: RISK_STOP_BORN_BREACHED,  on_fail: REJECT}
   - {id: RISK_STOP_TOO_TIGHT,      on_fail: REJECT}
+  - {id: RISK_BREAKEVEN_GEOMETRY,  on_fail: REJECT}
+  - {id: RISK_NO_CATALYST,         on_fail: REJECT}
+  - {id: RISK_COUNTER_REGIME,      on_fail: REJECT}
+  - {id: RISK_SLEEVE_HALTED,       on_fail: REJECT}
+  - {id: RISK_GOVERNOR_HALVED,     on_fail: RESIZE}
   - {id: RISK_QTY_ZERO,            on_fail: REJECT}
 
 # ----------------------------------------------------------------------
@@ -140,10 +177,18 @@ sectors:
   COMM:        [GOOGL, META, NFLX, DIS]
   CONS_DISC:   [AMZN, TSLA, HD, LOW, NKE, SBUX, MCD, UBER, ABNB, BKNG]
   CONS_STAPLE: [WMT, COST]
-  FINANCIAL:   [JPM, BAC, WFC, GS, MS, C, SCHW, COIN, HOOD, SOFI]
+  FINANCIAL:   [JPM, BAC, WFC, GS, MS, C, SCHW, SOFI]
   ENERGY:      [XOM, CVX, COP, SLB]
   HEALTH:      [LLY, UNH, JNJ, ABBV, MRK, PFE]
   INDUSTRIAL:  [CAT, DE, GE, RTX, BA, UPS]
+  # Effectiveness batch (2026-12-11): the names that actually traded
+  # together this span. COIN and HOOD moved out of FINANCIAL - a crypto
+  # exchange and a crypto-revenue broker correlate with the miners, not
+  # with JPM. AI_INFRA groups the GPU-datacenter complex the funnel
+  # surfaces as separate symbols of one bet.
+  CRYPTO:      [COIN, HOOD, MARA, MSTR, RIOT, CIFR, HUT, CLSK, WULF, BMNR,
+                IBIT, GLXY]
+  AI_INFRA:    [CRWV, NBIS, APLD, SMCI]
   # 2026-10-30 ETF cohort: SPY/VOO track the same index and QQQ/VUG are
   # heavily correlated, so one INDEX bucket makes the 4% cap treat the
   # equity-index complex as one bet. GLD and TLT are genuinely distinct

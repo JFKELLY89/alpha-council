@@ -28,14 +28,18 @@ class SleeveManager:
 
     def __init__(self, orders: Any, market: Any, db: Database,
                  scoring: dict[str, Any], council: Any = None,
-                 journal: Any = None):
+                 journal: Any = None, risk_cfg: dict[str, Any] | None = None):
         self.db = db
         self.orders = orders
         cfg = scoring.get("sleeves", {})
         self.enabled = bool(cfg.get("enabled", False))
         self.etf = ETFSleeve(orders, market, db, scoring)
+        # The loss governor's config lives in risk_constitution.yaml with
+        # the other capital-preservation gates (effectiveness batch,
+        # 2026-12-11); the stock sleeve receives just its block.
         self.stock = StockSleeve(council, orders, market, journal, db,
-                                 scoring)
+                                 scoring,
+                                 governor=(risk_cfg or {}).get("governor"))
         # The stock sleeve never trades the beta basket or the priors
         # cohort: those symbols are the ETF sleeve's and the options
         # desk's territory.

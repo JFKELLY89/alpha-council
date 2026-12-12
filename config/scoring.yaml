@@ -119,7 +119,7 @@ tiers:
                                   # only surviving EOSE pair expired at DTE 9
                                   # and the PM had nothing spanning its horizon
     max_councils_per_scan: 3
-    max_councils_per_day: 30
+    max_councils_per_day: 12
 
   2:
     pre_score_floor: 56.0
@@ -137,7 +137,7 @@ tiers:
     max_leg_spread_pct: 0.20
     dte: [5, 30]
     max_councils_per_scan: 3
-    max_councils_per_day: 30
+    max_councils_per_day: 12
 
   3:
     # v2.4: Tier 3 relaxes SCORE and CONFIDENCE, not liquidity.
@@ -158,7 +158,7 @@ tiers:
     max_leg_spread_pct: 0.22
     dte: [5, 30]
     max_councils_per_scan: 4
-    max_councils_per_day: 30
+    max_councils_per_day: 12
 
 # Hard floor beneath every tier. The ladder may not go below these.
 liquidity_floor:
@@ -186,6 +186,58 @@ council_seats:
   # minutes after its own stop; BMNR passed PM and Red Team 4.5h after
   # one). The stock sleeve had this gate; the options track did not.
   reentry_cooldown_hours: 24.0
+  # Effectiveness batch (2026-12-11), on the operator's word.
+  # Options entries require a dated catalyst: lifetime, MOMENTUM-track
+  # options closed 96 trades at -$5,851 vs EVENT's 74 at -$3,986 -
+  # neither has edge yet, and the catalyst-free majority bleeds hardest.
+  # A MOMENTUM thesis still expresses via the long-only stock sleeve.
+  options_require_event_track: true
+  # Council-economy floor, applied at seat allocation by BOTH tracks
+  # (options and stock). Dec 7-11 ran ~20 councils/day at $3.3-4.4/day
+  # with the marginal approval the losing trade; a 78 floor keeps the
+  # top ~5-6/day. This is spend discipline, not a quality claim: scores
+  # above 78 also lost last week.
+  min_council_score: 78.0
+
+# ----------------------------------------------------------------------
+# deterministic market-regime gate (effectiveness batch, 2026-12-11)
+# SPY's last completed daily close vs its 20-day SMA, computed once per
+# ET date from the desk's own bars (quant/benchmark.py) - NOT the
+# premarket brief's LLM prose. Counter-trend candidacies without a dated
+# catalyst are filtered at seat allocation and refused at risk
+# (RISK_COUNTER_REGIME). Dec 7: five bearish spreads opened into a
+# rising tape and died on the bounce.
+# ----------------------------------------------------------------------
+regime_gate:
+  enabled: true
+  sma_days: 20
+  counter_regime_requires_event: true
+
+# ----------------------------------------------------------------------
+# per-analyst directional calibration (effectiveness batch, 2026-12-11)
+# Nightly: every matured bull/bear/PM prediction is Brier-scored against
+# the symbol's realized forward return (evolution/calibration.py); the
+# rolling record rides into PM and Red Team evidence as
+# analyst_calibration. Measurement first - no deterministic reweighting
+# until the record justifies one.
+# ----------------------------------------------------------------------
+analyst_calibration:
+  enabled: true
+  horizon_trading_days: 5
+  rolling_window_scores: 60
+  min_scores_to_report: 10
+  max_symbols_per_night: 40
+  max_rows_per_night: 400
+
+# ----------------------------------------------------------------------
+# nightly benchmark line (effectiveness batch, 2026-12-11)
+# The desk states its own alpha vs SPY/QQQ in every nightly report
+# (BENCHMARK_REPORT) from a stored baseline instead of leaving the
+# comparison to the weekly operator review.
+# ----------------------------------------------------------------------
+benchmark:
+  enabled: true
+  symbols: [SPY, QQQ]
 
 # ----------------------------------------------------------------------
 # market-implied priors (hackathon review idea #5, 2026-10-30)
@@ -247,7 +299,7 @@ sleeves:
     max_positions: 6
     max_position_pct_of_equity: 6.0
     risk_pct_of_equity_per_trade: 0.75  # stop-distance sizing cap
-    min_stop_distance_pct: 1.0      # tighter is churn, not a stop
+    min_stop_distance_pct: 1.5      # tighter is churn, not a stop (1.0 -> 1.5, 2026-12-11)
     max_stop_distance_pct: 12.0     # wider is a thesis, not a stop
     councils_per_scan: 1            # unheard finalists get one seat
     time_stop_horizon_multiple: 1.5
@@ -554,6 +606,10 @@ alpha_evolution:
   operator_approval_required: true     # refuses without operator approval
   max_active_challengers: 1
   max_changes_per_challenger: 3
+  # Effectiveness batch (2026-12-11): a challenger that loses to the
+  # champion with sufficient evidence this many consecutive nights is
+  # retired, freeing the single shadow slot for a fresh hypothesis.
+  challenger_retirement_consecutive_keeps: 5
 
   competition:
     min_observations_to_propose: 8
@@ -588,3 +644,8 @@ alpha_evolution:
     - sleeves.          # capital allocation is the operator's, never evolution's
     - rhetoric_audit.
     - priors.
+    - governor.          # the loss brake is never evolution-tunable
+    - regime_gate.
+    - council_seats.
+    - benchmark.
+    - analyst_calibration.

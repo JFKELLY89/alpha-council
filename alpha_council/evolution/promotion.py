@@ -100,6 +100,31 @@ def recommend(champion: StrategyPerformance,
     )
 
 
+async def keep_champion_streak(db: Database, challenger_id: str) -> int:
+    """Consecutive most-recent KEEP_CHAMPION recommendations for this
+    challenger, with the evidence bar met (INSUFFICIENT nights are not a
+    verdict on the hypothesis and break nothing but also count nothing).
+
+    Effectiveness batch (2026-12-11): the input to challenger
+    retirement. A challenger that keeps losing with sufficient evidence
+    night after night has had its hearing.
+    """
+    rows = await db.fetchall(
+        "SELECT recommendation, evidence_strength "
+        "FROM promotion_recommendations WHERE challenger_id=? "
+        "ORDER BY generated_at DESC LIMIT 30", (challenger_id,))
+    streak = 0
+    for r in rows:
+        strength = str(r["evidence_strength"] or "")
+        if strength == "INSUFFICIENT":
+            continue
+        if str(r["recommendation"]) == "KEEP_CHAMPION":
+            streak += 1
+            continue
+        break
+    return streak
+
+
 async def persist(db: Database, rec: PromotionRecommendation) -> None:
     await db.execute(
         "INSERT INTO promotion_recommendations(recommendation_id, "
