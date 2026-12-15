@@ -65,6 +65,9 @@ from alpha_council.execution.position_monitor import PositionMonitor  # noqa: E4
 from alpha_council.execution.presubmit import PreSubmitRefresher  # noqa: E402
 from alpha_council.intelligence.news import NewsIntelligence  # noqa: E402
 from alpha_council.intelligence.sec import SECIntelligence  # noqa: E402
+from alpha_council.intelligence.validation import (  # noqa: E402
+    TickerNameValidator,
+)
 from alpha_council.journal.marks import LiveMarkSource  # noqa: E402
 from alpha_council.journal.shadow_book import (  # noqa: E402
     RejectedShadowBook,
@@ -311,7 +314,15 @@ async def run(args: argparse.Namespace) -> int:
         monitor = PositionMonitor(db, market, orders, journal, scoring,
                                   risk_cfg, marks=marks, shadows=shadows)
 
-        news = NewsIntelligence(api, db, scoring)
+        # F23a (2026-12-14): vendor stories must reference the company
+        # they are tagged with, or the tag never becomes an event.
+        validator = None
+        if scoring.get("discovery", {}).get("ticker_validation_enabled",
+                                            True):
+            validator = TickerNameValidator(db, settings.sec_user_agent)
+            say("  ticker validation: enabled (vendor story must reference "
+                "the tagged company)")
+        news = NewsIntelligence(api, db, scoring, validator=validator)
         sec_cfg = scoring.get("sec", {})
         sec = None
         if sec_cfg.get("enabled", True):
@@ -320,7 +331,11 @@ async def run(args: argparse.Namespace) -> int:
                 max_symbols_per_cycle=int(
                     sec_cfg.get("max_symbols_per_cycle", 40)),
                 cooldown_seconds=float(sec_cfg.get("cooldown_seconds", 600)))
-            say("  sec collector    : enabled (EDGAR active-universe polling)")
+            sec_global_on = scoring.get("discovery", {}).get(
+                "sec_global_injection_enabled", False)
+            say("  sec collector    : enabled (EDGAR active-universe polling"
+                + (", global filing discovery ON" if sec_global_on else "")
+                + ")")
 
         # Capital sleeves (2026-10-30): 30% ETF beta, 30% council-driven
         # stock sleeve, options desk unchanged against its own NAV.

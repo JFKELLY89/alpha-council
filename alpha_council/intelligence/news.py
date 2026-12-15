@@ -128,6 +128,12 @@ class NewsStats:
     events: int = 0
     symbols_with_events: int = 0
     by_type: dict[str, int] = field(default_factory=dict)
+    # F23a (2026-12-14): (symbol, story) pairs rejected because the story
+    # never references the tagged company, and symbols the name map could
+    # not resolve (those fail OPEN).
+    validation_rejected: int = 0
+    validation_unknown: int = 0
+    rejected_examples: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +141,9 @@ class NewsStats:
             "duplicates": self.duplicates, "clusters": self.clusters,
             "events": self.events,
             "symbols_with_events": self.symbols_with_events,
+            "validation_rejected": self.validation_rejected,
+            "validation_unknown": self.validation_unknown,
+            "rejected_examples": list(self.rejected_examples),
             "by_type": dict(sorted(self.by_type.items(),
                                    key=lambda kv: -kv[1])),
         }
@@ -301,10 +310,13 @@ class NewsIntelligence:
     """Fetches, scores, and persists news events for the EVENT track."""
 
     def __init__(self, api: AlpacaRestClient, db: Database,
-                 config: dict[str, Any]):
+                 config: dict[str, Any], validator: Any = None):
         self.api = api
         self.db = db
         self.config = config
+        # F23a: optional TickerNameValidator. None = guard off (tests,
+        # one-off scripts); the live desk wires one in run_alpha_council.
+        self.validator = validator
         self.weights = config.get("catalyst_weights", {
             "materiality": 0.30, "freshness": 0.20,
             "source_reliability": 0.20, "market_confirmation": 0.15,
@@ -374,6 +386,9 @@ class NewsIntelligence:
 
         await self._persist_items(items)
 
+        if self.validator is not None:
+            await self.validator.ensure_loaded(now)
+
         requested = {s.upper() for s in symbols}
         events: dict[str, list[IntelligenceEvent]] = {}
         for members in clusters.values():
@@ -386,6 +401,22 @@ class NewsIntelligence:
             for symbol in primary.symbols:
                 if symbol not in requested and not include_offcore:
                     continue
+                # F23a: a story that never references the tagged company
+                # is a wrong tag ("Marks Electrical" tagged MRK), not
+                # evidence. Reject it before an event is born.
+                if self.validator is not None:
+                    story_text = " ".join(filter(None, [
+                        primary.title, primary.summary or "",
+                        (primary.content_text or "")[:2000]]))
+                    verdict = self.validator.validate(symbol, story_text)
+                    if verdict == "mismatch":
+                        self.stats.validation_rejected += 1
+                        if len(self.stats.rejected_examples) < 5:
+                            self.stats.rejected_examples.append(
+                                f"{symbol}: {primary.title[:70]}")
+                        continue
+                    if verdict == "unknown":
+                        self.stats.validation_unknown += 1
                 event = self._score(primary, members, symbol, has_tier1,
                                     price_returns.get(symbol), now)
                 events.setdefault(symbol, []).append(event)

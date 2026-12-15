@@ -599,15 +599,17 @@ class TradingSession:
             try:
                 symbols = await bounded(
                     self.scanner.discovery.refresh(now=now), "discovery")
-                intel, benchmark_return, _, raw_events = await bounded(
+                (intel, benchmark_return, _, raw_events,
+                 sec_global) = await bounded(
                     self._gather_intelligence(symbols, now), "intelligence")
-                injected = self._inject_offcore_news(symbols, intel,
-                                                     raw_events, now)
-                if injected:
+                news_inj, sec_inj = self._inject_offcore_news(
+                    symbols, intel, raw_events, now, sec_symbols=sec_global)
+                if news_inj or sec_inj:
                     await self.log("INFO", "NEWS_INJECTION",
-                                   f"{injected} off-universe symbol(s) "
-                                   "injected from material news",
-                                   {"scan_id": scan_id})
+                                   f"{news_inj} news + {sec_inj} sec-filing "
+                                   "off-universe injection(s)",
+                                   {"scan_id": scan_id, "news": news_inj,
+                                    "sec": sec_inj})
 
                 result = await bounded(self.scanner.run(
                     scan_id, tier=self.tiers.tier, intel_by_symbol=intel,
@@ -879,18 +881,23 @@ class TradingSession:
     def _inject_offcore_news(self, universe_symbols: Sequence[str],
                              intel: dict[str, IntelSummary],
                              raw_events: dict[str, list[Any]],
-                             now: datetime) -> int:
-        """Spec §10.2: fresh material news may inject an off-universe symbol.
+                             now: datetime,
+                             sec_symbols: set[str] | frozenset[str]
+                             = frozenset()) -> tuple[int, int]:
+        """Spec §10.2: fresh material evidence may inject an off-universe
+        symbol - news-tagged, or (F23b) a market-wide EDGAR filer, which
+        carries DiscoverySource.SEC_EVENT so the track classifier and the
+        discovery ledger both see the lane.
 
         The injection only enters the pool; every eligibility, data-density
         and quality gate still applies downstream. No headline can generate
-        an order. Returns the number of symbols admitted.
+        an order. Returns (news admissions, sec admissions).
         """
         if not self.config.get("discovery", {}).get(
                 "event_injection_enabled", True):
-            return 0
+            return 0, 0
         universe = {s.upper() for s in universe_symbols}
-        injected = 0
+        news_injected = sec_injected = 0
         for symbol, summary in intel.items():
             sym = symbol.upper()
             if sym in universe or not summary.has_material_catalyst:
@@ -900,13 +907,22 @@ class TradingSession:
             if events:
                 facts = getattr(events[0], "extracted_facts", None) or [""]
                 headline = str(facts[0])[:80]
+            if sym in sec_symbols:
+                source = DiscoverySource.SEC_EVENT
+                reason = (f"sec filing injection: {headline}"
+                          if headline else "material sec filing")
+            else:
+                source = DiscoverySource.ALPACA_NEWS
+                reason = (f"news injection: {headline}"
+                          if headline else "material news")
             admitted = self.scanner.discovery.universe.inject(
-                Injection(symbol=sym, source=DiscoverySource.ALPACA_NEWS,
-                          reason=f"news injection: {headline}"
-                          if headline else "material news"), now)
+                Injection(symbol=sym, source=source, reason=reason), now)
             if admitted:
-                injected += 1
-        return injected
+                if source is DiscoverySource.SEC_EVENT:
+                    sec_injected += 1
+                else:
+                    news_injected += 1
+        return news_injected, sec_injected
 
     async def breadth_check(self) -> None:
         """Widen the search. Never touches quality thresholds."""
@@ -1158,10 +1174,11 @@ class TradingSession:
     async def _gather_intelligence(
         self, symbols: Sequence[str], now: datetime
     ) -> tuple[dict[str, IntelSummary], float, dict[str, float],
-               dict[str, list[Any]]]:
+               dict[str, list[Any]], set[str]]:
         """Fetch news and price response for the discovery universe.
 
-        Returns (intel by symbol, benchmark return, day returns).
+        Returns (intel by symbol, benchmark return, day returns, raw
+        events, SEC-global injectable symbols).
 
         Every failure path returns empty rather than raising. A news outage
         degrades every candidate to the MOMENTUM track, which is a worse
@@ -1172,7 +1189,7 @@ class TradingSession:
             snapshots = await self.market.snapshots(list(symbols))
         except Exception as exc:  # noqa: BLE001
             await self.log("WARN", "INTEL_SNAPSHOTS_FAILED", str(exc)[:200])
-            return empty, 0.0, {}, {}
+            return empty, 0.0, {}, {}, set()
 
         returns: dict[str, float] = {}
         for symbol, snap in snapshots.items():
@@ -1185,7 +1202,7 @@ class TradingSession:
             self.universe_config.get("benchmarks", {}).get("broad", "SPY"), 0.0)
 
         if self.news is None:
-            return empty, benchmark, returns, {}
+            return empty, benchmark, returns, {}, set()
 
         disc_cfg = self.config.get("discovery", {})
         try:
@@ -1199,7 +1216,7 @@ class TradingSession:
                     disc_cfg.get("event_injection_enabled", True)))
         except Exception as exc:  # noqa: BLE001
             await self.log("WARN", "INTEL_COLLECT_FAILED", str(exc)[:200])
-            return empty, benchmark, returns, {}
+            return empty, benchmark, returns, {}, set()
 
         # SEC EDGAR rides the same sweep (§10.1). A collector failure costs
         # SEC coverage for one cycle, never the scan.
@@ -1219,6 +1236,29 @@ class TradingSession:
             except Exception as exc:  # noqa: BLE001
                 await self.log("WARN", "SEC_COLLECT_FAILED", str(exc)[:200])
 
+        # F23b (2026-12-14): the market-wide EDGAR lane. First-party
+        # catalyst supply for off-universe filers, immune to news-vendor
+        # swaps. Failure costs the lane for one sweep, never the scan.
+        sec_global: set[str] = set()
+        if (self.sec is not None and disc_cfg.get(
+                "sec_global_injection_enabled", False)):
+            try:
+                g_events, g_info = await self.sec.collect_global(
+                    list(symbols), price_returns=returns, now=now)
+                for symbol, evs in g_events.items():
+                    events.setdefault(symbol, []).extend(evs)
+                sec_global = set(g_info.get("injectable", set()))
+                g_stats = g_info.get("stats", {})
+                if g_events or g_stats.get("errors"):
+                    await self.log(
+                        "INFO", "SEC_GLOBAL_COLLECTED",
+                        f"{g_stats.get('events_new', 0)} new filing "
+                        f"event(s), {g_stats.get('events_reserved', 0)} "
+                        f"re-served, {len(sec_global)} injectable",
+                        g_stats)
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "SEC_GLOBAL_FAILED", str(exc)[:200])
+
         intel = {symbol: summarize_intel(evs)
                  for symbol, evs in events.items() if evs}
         material = sum(1 for s in intel.values() if s.has_material_catalyst)
@@ -1229,7 +1269,7 @@ class TradingSession:
         # The scorer needs summaries; the evidence builder needs the raw
         # events. Returning only summaries left every Catalyst analyst
         # reporting an empty intelligence set.
-        return intel, benchmark, returns, dict(events)
+        return intel, benchmark, returns, dict(events), sec_global
 
     async def _portfolio_state(self) -> PortfolioState | None:
         # MCP first when available, REST otherwise. ControlPlane records

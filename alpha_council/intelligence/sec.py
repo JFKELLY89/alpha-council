@@ -29,9 +29,12 @@ Boundaries this module keeps:
   DEGRADATION IS LOUD AND HARMLESS. Any failure returns {} and logs
   collector degradation (§25). SEC being down never costs a scan.
 
-The global current-filings feed (§10.1 "off-core discovery", a SHOULD) is
-deliberately not built: config ships sec_global_injection_enabled: false
-and the spec licenses skipping it when a robust feed is not verified.
+The global current-filings lane (§10.1 "off-core discovery") was
+deliberately skipped at MVP; F23 (2026-12-14) built it. Alpaca's news
+provider swap silently killed the only catalyst-first discovery path,
+so discovery now also reads EDGAR's market-wide current-filings feed -
+first-party, no vendor able to swap it away - and material off-universe
+filers are injected with DiscoverySource.SEC_EVENT. See collect_global.
 
 Place at: alpha_council/intelligence/sec.py
 """
@@ -61,6 +64,14 @@ from alpha_council.utils.time import iso_utc, utc_now
 SOURCE_ID = "sec_edgar"
 TICKER_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
+# Market-wide "what was just filed" feed (F23b). Atom output, newest
+# first, stable for decades; {form} is URL-escaped by the caller.
+GETCURRENT_URL = ("https://www.sec.gov/cgi-bin/browse-edgar?"
+                  "action=getcurrent&type={form}&company=&dateb="
+                  "&owner=include&count={count}&output=atom")
+# system_state key: global filings still fresh enough to re-serve, so an
+# injected symbol keeps its catalyst evidence across scans and restarts.
+GLOBAL_LEDGER_KEY = "sec_global_ledger"
 
 # Priority forms (§10.1) -> (materiality band, freshness half-life minutes).
 # 424B* is matched by prefix below.
@@ -135,6 +146,52 @@ def item_strength(items: str) -> float:
     return best if best > 0 else 0.4
 
 
+def parse_getcurrent_atom(xml_text: str) -> list[dict[str, Any]]:
+    """Entries of EDGAR's current-filings Atom feed, newest first.
+
+    Each entry: {form, cik, accession, updated}. Tolerant by design -
+    a malformed entry is skipped, a malformed feed returns []. Titles
+    look like "8-K - APPLE INC. (0000320193) (Filer)".
+    """
+    import re as _re
+    import xml.etree.ElementTree as ElementTree
+
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out: list[dict[str, Any]] = []
+    try:
+        root = ElementTree.fromstring(xml_text)
+    except ElementTree.ParseError:
+        return out
+    for entry in root.findall("a:entry", ns):
+        title = entry.findtext("a:title", "", ns) or ""
+        form_m = _re.match(r"\s*(.+?)\s+-\s+", title)
+        cik_m = _re.search(r"\((\d{7,10})\)", title)
+        accession = ""
+        entry_id = entry.findtext("a:id", "", ns) or ""
+        acc_m = _re.search(r"accession-number=([0-9-]+)", entry_id)
+        if acc_m:
+            accession = acc_m.group(1)
+        else:
+            link = entry.find("a:link", ns)
+            href = (link.get("href") or "") if link is not None else ""
+            acc_m = _re.search(r"/(\d{10}-\d{2}-\d{6})-index", href)
+            if acc_m:
+                accession = acc_m.group(1)
+        updated = None
+        raw_updated = entry.findtext("a:updated", "", ns) or ""
+        try:
+            updated = datetime.fromisoformat(
+                raw_updated.replace("Z", "+00:00"))
+        except ValueError:
+            updated = None
+        if form_m and cik_m and accession:
+            out.append({"form": form_m.group(1).strip().upper(),
+                        "cik": int(cik_m.group(1)),
+                        "accession": accession,
+                        "updated": updated})
+    return out
+
+
 @dataclass(slots=True)
 class SECStats:
     symbols_polled: int = 0
@@ -176,6 +233,7 @@ class SECIntelligence:
 
         self._client: httpx.AsyncClient | None = None
         self._cik_by_ticker: dict[str, int] = {}
+        self._ticker_by_cik: dict[int, str] = {}
         self._cursor = 0
         self._last_polled: dict[str, float] = {}
         self.stats = SECStats()
@@ -198,7 +256,7 @@ class SECIntelligence:
             await self._client.aclose()
             self._client = None
 
-    async def _get_json(self, url: str) -> Any:
+    async def _request(self, url: str) -> httpx.Response:
         """Rate-spaced GET. Raises on any non-200."""
         client = await self._ensure_client()
         async with self._req_lock:
@@ -210,7 +268,13 @@ class SECIntelligence:
         if r.status_code != 200:
             raise httpx.HTTPStatusError(
                 f"HTTP {r.status_code} {url}", request=r.request, response=r)
-        return r.json()
+        return r
+
+    async def _get_json(self, url: str) -> Any:
+        return (await self._request(url)).json()
+
+    async def _get_text(self, url: str) -> str:
+        return (await self._request(url)).text
 
     # ---- CIK map ----------------------------------------------------
 
@@ -226,6 +290,7 @@ class SECIntelligence:
                             ).total_seconds() < 86400:
                 self._cik_by_ticker = {k: int(v) for k, v in
                                        cached.get("map", {}).items()}
+                self._ticker_by_cik = {}
                 if self._cik_by_ticker:
                     return len(self._cik_by_ticker)
 
@@ -246,9 +311,19 @@ class SECIntelligence:
                 mapping[ticker] = int(cik)
         if mapping:
             self._cik_by_ticker = mapping
+            self._ticker_by_cik = {}
             await self.db.set_state("sec_cik_map", {
                 "fetched_at": iso_utc(), "map": mapping})
         return len(self._cik_by_ticker)
+
+    def _ticker_for_cik(self, cik: int) -> str | None:
+        """Primary listed ticker for a CIK. First map entry wins, and the
+        company-tickers file lists the primary line first (GOOGL before
+        GOOG), so dual-listed CIKs resolve to the prominent ticker."""
+        if not self._ticker_by_cik and self._cik_by_ticker:
+            for ticker, mapped in self._cik_by_ticker.items():
+                self._ticker_by_cik.setdefault(int(mapped), ticker)
+        return self._ticker_by_cik.get(int(cik))
 
     # ---- collection -------------------------------------------------
 
@@ -307,6 +382,216 @@ class SECIntelligence:
         if events:
             await self._persist_events(events)
         return events
+
+    # ---- global discovery lane (F23b, 2026-12-14) --------------------
+
+    async def collect_global(
+            self, universe_symbols: Sequence[str],
+            price_returns: dict[str, float] | None = None,
+            now: datetime | None = None,
+    ) -> tuple[dict[str, list[IntelligenceEvent]], dict[str, Any]]:
+        """Market-wide current-filings discovery.
+
+        Reads EDGAR's getcurrent feed for the configured forms, maps new
+        filers' CIKs to tickers, polls each new off-universe filer once
+        through the same submissions path the universe sweep uses, and
+        returns events keyed by symbol plus an `injectable` set: the
+        off-universe symbols whose best filing clears the materiality
+        bar while still fresh.
+
+        Filings worth injecting are written to a system_state ledger and
+        re-served (freshness recomputed, nothing re-persisted) on later
+        sweeps until they age out, so an injected symbol keeps its
+        catalyst evidence across scans and restarts instead of living
+        for exactly one scan. Fails open: any error costs coverage for
+        one sweep, never the scan.
+        """
+        from urllib.parse import quote
+
+        now = now or utc_now()
+        price_returns = price_returns or {}
+        cfg = self.config.get("sec", {})
+        lookback_h = int(cfg.get("global_lookback_hours", 24))
+        max_ciks = int(cfg.get("global_max_ciks_per_sweep", 15))
+        min_mat = float(cfg.get("global_min_materiality", 60))
+        forms = [str(f) for f in cfg.get("global_forms", ["8-K"])]
+        feed_count = int(cfg.get("global_feed_count", 100))
+
+        gstats: dict[str, Any] = {
+            "feed_entries": 0, "new_ciks_polled": 0, "events_new": 0,
+            "events_reserved": 0, "unmapped_ciks": 0, "errors": 0,
+            "skipped_known": 0, "ledger_size": 0}
+        events: dict[str, list[IntelligenceEvent]] = {}
+        injectable: set[str] = set()
+
+        if not await self.load_cik_map():
+            return events, {"stats": gstats, "injectable": injectable}
+        await self._ensure_registry()
+
+        cutoff = now - timedelta(hours=lookback_h)
+        universe = {s.upper() for s in universe_symbols}
+
+        # 1. Re-serve ledgered filings that are still inside the window.
+        ledger: dict[str, Any] = await self.db.get_state(
+            GLOBAL_LEDGER_KEY) or {}
+        keep: dict[str, Any] = {}
+        for accession, meta in ledger.items():
+            try:
+                published = datetime.fromisoformat(meta["published_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if published < cutoff:
+                continue
+            keep[accession] = meta
+            symbol = str(meta.get("symbol", "")).upper()
+            if not symbol:
+                continue
+            events.setdefault(symbol, []).append(self._ledger_event(
+                meta, published, price_returns.get(symbol), now))
+            gstats["events_reserved"] += 1
+
+        # 2. The market-wide feed names the CIKs that just filed.
+        new_filers: list[tuple[int, str]] = []
+        seen_ciks: set[int] = set()
+        for form in forms:
+            try:
+                xml_text = await self._get_text(GETCURRENT_URL.format(
+                    form=quote(form), count=feed_count))
+            except Exception as exc:  # noqa: BLE001 - one feed, one sweep
+                gstats["errors"] += 1
+                await self.db.log_event(
+                    "WARN", "sec", "SEC_GLOBAL_FEED_FAILED",
+                    f"{form}: {exc}"[:200])
+                continue
+            entries = parse_getcurrent_atom(xml_text)
+            gstats["feed_entries"] += len(entries)
+            for entry in entries:
+                if entry["accession"] in keep or entry["accession"] in ledger:
+                    continue
+                if entry["cik"] in seen_ciks:
+                    continue
+                symbol = self._ticker_for_cik(entry["cik"])
+                if symbol is None:
+                    gstats["unmapped_ciks"] += 1
+                    continue
+                symbol = symbol.upper()
+                if symbol in universe:
+                    continue  # the active-universe sweep owns it
+                seen_ciks.add(entry["cik"])
+                new_filers.append((entry["cik"], symbol))
+
+        # 3. Poll each new filer once through the existing submissions
+        #    path: same rate spacing, same dedup, same scoring.
+        saved_stats = self.stats
+        self.stats = SECStats()
+        new_events: dict[str, list[IntelligenceEvent]] = {}
+        try:
+            for _cik, symbol in new_filers[:max_ciks]:
+                gstats["new_ciks_polled"] += 1
+                self._last_polled[symbol] = _time.monotonic()
+                try:
+                    filings = await self._recent_filings(symbol, cutoff, now)
+                except Exception as exc:  # noqa: BLE001
+                    gstats["errors"] += 1
+                    await self.db.log_event(
+                        "WARN", "sec", "SEC_GLOBAL_POLL_FAILED",
+                        f"{symbol}: {exc}"[:200])
+                    continue
+                for filing in filings:
+                    event = await self._to_event(
+                        symbol, filing, price_returns.get(symbol), now)
+                    if event is None:
+                        continue
+                    events.setdefault(symbol, []).append(event)
+                    new_events.setdefault(symbol, []).append(event)
+                    gstats["events_new"] += 1
+                    if (filing["form"] in forms
+                            and event.materiality_score >= min_mat
+                            and filing.get("accession")):
+                        keep[filing["accession"]] = {
+                            "symbol": symbol,
+                            "item_id": event.item_id,
+                            "event_type": event.event_type,
+                            "title": (event.extracted_facts or [""])[0][:120],
+                            "url": (event.evidence_urls or [None])[0],
+                            "published_at": iso_utc(filing["accepted_at"]),
+                            "materiality": round(event.materiality_score, 1),
+                        }
+        finally:
+            gstats["skipped_known"] = self.stats.skipped_known
+            self.stats = saved_stats
+
+        if new_events:
+            await self._persist_events(new_events)
+
+        # 4. Injection candidates: off-universe, material, still fresh.
+        for symbol, evs in events.items():
+            if symbol in universe:
+                continue
+            best = max(evs, key=lambda e: e.materiality_score, default=None)
+            if (best is not None and best.materiality_score >= min_mat
+                    and best.freshness_score >= 25):
+                injectable.add(symbol)
+
+        gstats["ledger_size"] = len(keep)
+        gstats["injectable"] = len(injectable)
+        await self.db.set_state(GLOBAL_LEDGER_KEY, keep)
+        return events, {"stats": gstats, "injectable": injectable}
+
+    def _ledger_event(self, meta: dict[str, Any], published: datetime,
+                      price_return: float | None,
+                      now: datetime) -> IntelligenceEvent:
+        """Rebuild a ledgered filing as a current event: freshness,
+        novelty, direction and catalyst recomputed against now; the
+        stored materiality and item_id carried through. Never persisted -
+        the filing's row was written when it was first discovered."""
+        materiality = float(meta.get("materiality", 60.0))
+        age_minutes = (now - published).total_seconds() / 60
+        fresh = freshness_score(age_minutes, 240)
+        # Mirrors news.novelty_score bands on the filing's own age.
+        if age_minutes <= 30:
+            novelty = 100.0
+        elif age_minutes <= 120:
+            novelty = 80.0
+        elif age_minutes <= 360:
+            novelty = 55.0
+        elif age_minutes <= 1440:
+            novelty = 30.0
+        else:
+            novelty = 10.0
+        direction, confidence, _ = resolve_direction(
+            Direction.NEUTRAL, 0.0, price_return)
+        confirmation = market_confirmation(direction, price_return)
+        reliability = float(self.config.get(
+            "source_base_reliability", {}).get("government", 100))
+        weights = self.config.get("catalyst_weights", {
+            "materiality": 0.30, "freshness": 0.20,
+            "source_reliability": 0.20, "market_confirmation": 0.15,
+            "surprise": 0.15})
+        catalyst = clip(
+            weights["materiality"] * materiality
+            + weights["freshness"] * fresh
+            + weights["source_reliability"] * reliability
+            + weights["market_confirmation"] * confirmation
+            + weights["surprise"] * 50.0)
+        title = str(meta.get("title", ""))
+        url = meta.get("url")
+        return IntelligenceEvent(
+            event_id=f"evt_{new_uuid()[:12]}",
+            item_id=str(meta.get("item_id", "")), symbol=meta["symbol"],
+            event_type=str(meta.get("event_type", "sec_8-k")),
+            direction=direction, direction_confidence=confidence,
+            source_reliability_score=reliability,
+            freshness_score=fresh, novelty_score=novelty,
+            corroboration_score=100.0 if novelty >= 70 else 60.0,
+            materiality_score=clip(materiality),
+            surprise_score=50.0,
+            market_confirmation_score=confirmation,
+            catalyst_score=catalyst,
+            provisional=False,
+            extracted_facts=[title] if title else [],
+            evidence_urls=[url] if url else [],
+            created_at=now)
 
     async def _recent_filings(self, symbol: str, cutoff: datetime,
                               now: datetime) -> list[dict[str, Any]]:

@@ -45,7 +45,18 @@ discovery:
   enable_movers: true
   disable_source_on_403_for_session: true
   event_injection_enabled: true
-  sec_global_injection_enabled: false   # SHOULD, not MVP-blocking
+  # F23 (2026-12-14): Alpaca's silent news-provider swap (multi-symbol
+  # Benzinga-style -> single-symbol fiscal.ai) killed the news injection
+  # lane on Nov 13 and mis-tags tickers (a Marks Electrical story arrived
+  # tagged MRK). Two remediations, operator-approved Dec 14:
+  #   ticker_validation_enabled  - F23a: a vendor story must actually
+  #     reference the tagged company (name, cashtag, exchange tag) or the
+  #     tag is rejected before scoring. Unresolvable symbols fail OPEN.
+  #   sec_global_injection_enabled - F23b: market-wide EDGAR current-
+  #     filings discovery (first-party; no vendor can swap it away)
+  #     injects off-universe filers with material 8-Ks. Knobs under sec:.
+  ticker_validation_enabled: true
+  sec_global_injection_enabled: true
 
   # Stage-0 must never fetch chains or call an LLM.
   stage0_forbid_option_chain: true
@@ -595,6 +606,16 @@ sec:
   lookback_hours: 24
   max_symbols_per_cycle: 40      # rotating window; full set every few scans
   cooldown_seconds: 600          # per-symbol re-poll floor
+
+  # F23b global discovery lane (2026-12-14): market-wide current-filings
+  # feed -> new filers polled through the same submissions path.
+  global_forms: ["8-K"]          # feeds to read (one request per form)
+  global_feed_count: 100         # entries per feed fetch
+  global_max_ciks_per_sweep: 15  # new-filer submissions polls per scan
+  global_min_materiality: 60     # injection floor: a results/agreement/
+                                 # exec-change 8-K clears it; 7.01 Reg FD
+                                 # and 8.01 "other events" fluff does not
+  global_lookback_hours: 24      # filing cutoff + re-serve ledger window
 
 # ----------------------------------------------------------------------
 # Alpha Evolution (v2.5 §16) - advisory + shadow only during competition
