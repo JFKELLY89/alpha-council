@@ -68,6 +68,7 @@ from alpha_council.intelligence.sec import SECIntelligence  # noqa: E402
 from alpha_council.intelligence.validation import (  # noqa: E402
     TickerNameValidator,
 )
+from alpha_council.intelligence.vendors import build_vendors  # noqa: E402
 from alpha_council.journal.marks import LiveMarkSource  # noqa: E402
 from alpha_council.journal.shadow_book import (  # noqa: E402
     RejectedShadowBook,
@@ -322,7 +323,22 @@ async def run(args: argparse.Namespace) -> int:
             validator = TickerNameValidator(db, settings.sec_user_agent)
             say("  ticker validation: enabled (vendor story must reference "
                 "the tagged company)")
-        news = NewsIntelligence(api, db, scoring, validator=validator)
+        # C (2026-12-18): independent news vendors into the same pipeline.
+        # A provider without a key in .env is reported once and skipped;
+        # the desk runs unchanged until the key appears.
+        vendors, vendors_missing = build_vendors(settings, scoring)
+        if vendors or vendors_missing:
+            active = ", ".join(v.source_id for v in vendors) or "none"
+            parked = (f" (no key: {', '.join(vendors_missing)})"
+                      if vendors_missing else "")
+            say(f"  vendor news      : {active}{parked}")
+            await db.log_event(
+                "INFO", "news", "VENDOR_NEWS_STATUS",
+                f"{len(vendors)} vendor(s) active: {active}{parked}",
+                {"active": [v.source_id for v in vendors],
+                 "missing_key": vendors_missing})
+        news = NewsIntelligence(api, db, scoring, validator=validator,
+                                vendors=vendors)
         sec_cfg = scoring.get("sec", {})
         sec = None
         if sec_cfg.get("enabled", True):

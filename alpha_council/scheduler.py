@@ -490,15 +490,23 @@ class TradingSession:
                     (candidate.symbol, cutoff))
             if recent is not None:
                 then = recent.get("score")
-                unchanged = (then is not None
-                             and abs(candidate.final_opportunity_score
+                # 2026-12-18: the escape is DIRECTIONAL. abs() let natural
+                # freshness decay re-earn a seat (RKLB 12-17: abstained at
+                # 85.7, re-seated 35 minutes later at 80.2 because
+                # |85.7-80.2| >= 4 - the same 8-K, aged, produced an
+                # identical abstention for another $0.07). Only evidence
+                # that got materially STRONGER re-earns the council.
+                not_improved = (then is not None
+                                and (candidate.final_opportunity_score
                                      - float(then)) < rescore)
-                if unchanged:
+                if not_improved:
                     await self.log(
                         "INFO", "COUNCIL_SKIP_RECENT_ABSTAIN",
                         f"{candidate.symbol}: abstained at "
-                        f"{recent['created_at'][:16]}Z on materially "
-                        "unchanged evidence; seat passes on")
+                        f"{recent['created_at'][:16]}Z, score "
+                        f"{candidate.final_opportunity_score:.1f} vs "
+                        f"{float(then):.1f} then; evidence not materially "
+                        "improved; seat passes on")
                     continue
             eligible.append(candidate)
 

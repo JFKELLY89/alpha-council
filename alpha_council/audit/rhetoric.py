@@ -299,11 +299,12 @@ async def audit_closed_trade(db: Database, trade: dict[str, Any],
 
     elif reason == "UNDERLYING_TARGET":
         structure = await db.fetchone(
-            "SELECT o.short_strike FROM risk_evaluations r "
+            "SELECT o.short_strike, o.long_strike FROM risk_evaluations r "
             "JOIN option_structures o ON o.structure_id = r.structure_id "
             "WHERE r.decision_id=? ORDER BY r.evaluated_at DESC LIMIT 1",
             (decision_id,))
         strike = float((structure or {}).get("short_strike") or 0)
+        long_strike = float((structure or {}).get("long_strike") or 0)
         if not bars or not strike:
             findings.append(Finding(
                 "EXIT_CLAIM", "exit_level:UNDERLYING_TARGET", strike or None,
@@ -311,14 +312,38 @@ async def audit_closed_trade(db: Database, trade: dict[str, Any],
         else:
             lows = min(float(b["low"]) for b in bars)
             highs = max(float(b["high"]) for b in bars)
-            touched = (lows <= strike <= highs
+            # F24 (2026-12-16, fixed 2026-12-18): the target comparator
+            # must know the trade's direction. A bear put spread's target
+            # is met when the underlying trades AT OR BELOW the short
+            # strike - bars entirely below it are the target met
+            # decisively, not missed (the IBIT false alarm: bars
+            # [24.41, 24.67] vs short strike 25.00 graded INCONSISTENT).
+            # Direction comes from the proposal, falling back to spread
+            # geometry (debit put spread: long strike above short).
+            proposal = await db.fetchone(
+                "SELECT direction FROM trade_proposals "
+                "WHERE decision_id=? AND trade=1 "
+                "ORDER BY revision DESC LIMIT 1", (decision_id,))
+            direction = str((proposal or {}).get("direction") or "").upper()
+            if direction not in ("BULLISH", "BEARISH") and long_strike:
+                direction = ("BEARISH" if long_strike > strike
+                             else "BULLISH")
+            if direction == "BEARISH":
+                met = lows <= strike * (1 + tolerance_rel)
+                wording = "at/below short strike (bearish target)"
+            elif direction == "BULLISH":
+                met = highs >= strike * (1 - tolerance_rel)
+                wording = "at/above short strike (bullish target)"
+            else:
+                met = (lows <= strike <= highs
                        or abs(highs - strike) / strike <= tolerance_rel
                        or abs(lows - strike) / strike <= tolerance_rel)
+                wording = "touching short strike (direction unknown)"
             findings.append(Finding(
                 "EXIT_CLAIM", "exit_level:UNDERLYING_TARGET", strike,
-                "CONSISTENT" if touched else "INCONSISTENT",
+                "CONSISTENT" if met else "INCONSISTENT",
                 f"bars [{lows:.2f}, {highs:.2f}] vs short strike "
-                f"{strike:.2f}", {}))
+                f"{strike:.2f}, {wording}", {"direction": direction or "?"}))
 
     elif reason == "TIME_STOP":
         structure = await db.fetchone(

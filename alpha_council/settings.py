@@ -80,6 +80,12 @@ class Settings(BaseSettings):
     # ---- osint ----
     sec_user_agent: str = "AlphaCouncil/0.1 operator@example.com"
 
+    # ---- vendor news (C, 2026-12-18) ----
+    # Independent catalyst-news vendors. Empty key = that lane stays off
+    # (logged once at startup); the desk runs unchanged without them.
+    finnhub_api_key: SecretStr = SecretStr("")
+    polygon_api_key: SecretStr = SecretStr("")
+
     # ------------------------------------------------------------------
     # validators
     # ------------------------------------------------------------------
@@ -158,6 +164,12 @@ class Settings(BaseSettings):
     def has_anthropic(self) -> bool:
         return bool(self.anthropic_api_key.get_secret_value())
 
+    def has_finnhub(self) -> bool:
+        return bool(self.finnhub_api_key.get_secret_value())
+
+    def has_polygon(self) -> bool:
+        return bool(self.polygon_api_key.get_secret_value())
+
     # ------------------------------------------------------------------
     # safety
     # ------------------------------------------------------------------
@@ -190,6 +202,8 @@ class Settings(BaseSettings):
             "alpaca_credentials": "present" if self.has_alpaca_credentials() else "MISSING",
             "openai_key": "present" if self.has_openai() else "missing",
             "anthropic_key": "present" if self.has_anthropic() else "missing",
+            "finnhub_key": "present" if self.has_finnhub() else "missing",
+            "polygon_key": "present" if self.has_polygon() else "missing",
             "sec_user_agent": self.sec_user_agent,
         }
 

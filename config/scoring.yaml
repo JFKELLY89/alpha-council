@@ -84,6 +84,27 @@ discovery:
     min_iex_bars_last_session: 40      # data-density proxy, RTH 5-min bars
     min_recent_dollar_volume_proxy: 25000000
 
+# C (2026-12-18, operator-approved): independent news vendors feeding
+# the same normalize -> cluster -> validate -> score pipeline as Alpaca
+# news. Restores news-speed catalysts (analyst moves, M&A, FDA headlines
+# that never hit a filing) and makes cross-publisher corroboration
+# structurally possible again (single-source feeds cluster alone). Keys
+# live in .env (FINNHUB_API_KEY / POLYGON_API_KEY); a provider without a
+# key is skipped with one startup line, and the F23a ticker validation
+# guard vets every vendor item like any other.
+vendor_news:
+  enabled: true
+  providers: [finnhub, polygon]
+  # Market-roundup listicles arrive tagged with a dozen symbols; past
+  # this many the tags are spray, not evidence.
+  max_symbols_per_item: 8
+  finnhub:
+    max_symbol_calls: 30        # per-symbol company news, requested order
+    pace_seconds: 1.05          # free tier ~60 req/min
+    general_sweep: true         # one market-wide pull when injecting
+  polygon:
+    limit: 100                  # one global pull per sweep (~5 req/min tier)
+
 fast_score_weights:
   directional_conviction: 0.30         # abs(Momentum - 50) * 2
   relative_volume: 0.25

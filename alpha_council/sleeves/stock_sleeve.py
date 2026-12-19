@@ -352,10 +352,13 @@ class StockSleeve:
         """The options seat allocator's abstain cooldown, applied here.
 
         A PM abstain on the symbol within the cooldown window does not
-        earn another council unless the candidate's score has moved by
+        earn another council unless the candidate's score has RISEN by
         the rescore delta - without this the sleeve re-hears the same
         leftover every scan (CIFR: five identical abstentions,
-        2026-11-03, the PM itself citing "no material change").
+        2026-11-03, the PM itself citing "no material change"). The
+        directional comparison is deliberate (2026-12-18): an abs()
+        delta let ordinary freshness decay count as changed evidence
+        (RKLB 12-17, options track).
         """
         cs = self.config.get("council_seats", {})
         cooldown_h = float(cs.get("abstain_cooldown_hours", 2.0))
@@ -375,7 +378,7 @@ class StockSleeve:
             return False
         then = recent.get("score")
         return (then is not None
-                and abs(candidate.final_opportunity_score - float(then))
+                and (candidate.final_opportunity_score - float(then))
                 < rescore)
 
     async def _equity_council(self, candidate: CandidateFeatures,

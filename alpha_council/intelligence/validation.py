@@ -9,16 +9,25 @@ trusted the tag - the event scorer, the EVENT track, the PM's evidence
 block. This module is the guard.
 
 A tagged (symbol, story) pair is accepted when the story text actually
-references the company, in any of four ways:
+references the company, in any of five ways:
 
   1. The company's distinctive name appears. Names come from the SEC
      company-tickers map with corporate suffixes stripped
      ("MERCK & CO. INC." -> "merck"); a generic leading word requires
      the second word too ("AMERICAN AIRLINES GROUP" -> "american
      airlines", so an American Express story cannot satisfy AAL).
-  2. A cashtag appears: $MRK.
-  3. An exchange-qualified tag appears: "NYSE: MRK", "(NASDAQ: MRK)".
-  4. A parenthesized tag "(MRK)" appears, or - for tickers of 4+
+  2. F23-w1 (2026-12-18): ANY distinctive token of the registered
+     title, not only the leading phrase. Week-one kills showed the
+     phrase anchor losing real stories: "Disney+" stories cannot
+     contain "walt" (the WALT DISNEY CO anchor), and brand extensions
+     defeat strict word boundaries ("UnitedHealthcare" never matches
+     \bunitedhealth\b). Tokens of 8+ letters therefore also match as
+     prefixes, and a standalone story word that is itself a prefix of
+     a long distinctive token ("Citi" for CITIGROUP) counts. Generic
+     tokens (entertainment, financial, motors...) never match alone.
+  3. A cashtag appears: $MRK.
+  4. An exchange-qualified tag appears: "NYSE: MRK", "(NASDAQ: MRK)".
+  5. A parenthesized tag "(MRK)" appears, or - for tickers of 4+
      letters that are not common English words - the bare uppercase
      ticker as a standalone word.
 
@@ -61,6 +70,35 @@ _GENERIC_LEAD = frozenset("""
     first general american national united international global advanced
     standard digital pacific atlantic northern southern western eastern
     capital royal grand allied century consolidated
+    """.split())
+
+# F23-w1: tokens that appear inside registered titles but are far too
+# generic to identify a company on their own ("AMC ENTERTAINMENT" must
+# not match every story containing "entertainment"). They still count
+# as part of a multi-word phrase; they never match as a lone token.
+_GENERIC_TOKENS = frozenset("""
+    entertainment financial financials bancorp bancshares airlines
+    airline airways motors motor automotive systems technologies
+    technology industries industrial communications pharmaceutical
+    pharmaceuticals therapeutics sciences science energy resources
+    properties partners enterprises solutions services brands foods
+    media networks network software semiconductor semiconductors
+    materials platforms dynamics electric electronics acquisition
+    acquisitions issue issues growth value income digital health
+    healthcare medical capital markets exchange banks banking
+    """.split())
+
+# F23-w1: standalone story words barred from the abbreviation tier (a
+# story word that is a prefix of a distinctive token). "united" must
+# never satisfy UNITEDHEALTH via a United Airlines story.
+_ABBREV_STOP = _GENERIC_LEAD | _GENERIC_TOKENS | frozenset("""
+    tech auto bank data info food farm care life land world water
+    power united inter micro super trans metro smart alpha beta delta
+    group gold home star news best cash fast real play love nice open
+    save talk team true turn well work year fund core gain good grow
+    high hold huge main move next only over plan plus rise safe same
+    sell ship shop stay sure time want will with free ever loan ride
+    road rock site step wrap
     """.split())
 
 # Tickers of 4+ letters that are also ordinary headline words; the bare
@@ -108,6 +146,20 @@ def initialism(title: str) -> str | None:
     if len(sig) < 2:
         return None
     return "".join(t[0] for t in sig)
+
+
+def distinctive_tokens(title: str) -> list[str]:
+    """F23-w1: every token of the registered title that can identify the
+    company ON ITS OWN. "WALT DISNEY CO" -> ["walt", "disney"], so a
+    "Disney+ raises prices" story matches without the word "walt".
+    Generic words (leads like "american", fillers like "entertainment",
+    ordinary English like "gold" - BARRICK GOLD must not match every
+    bullion story) and anything under 4 characters never qualify alone."""
+    return [t for t in _significant_tokens(title)
+            if len(t) >= 4
+            and t not in _GENERIC_LEAD
+            and t not in _GENERIC_TOKENS
+            and t.upper() not in _COMMON_WORDS]
 
 
 class TickerNameValidator:
@@ -198,9 +250,19 @@ class TickerNameValidator:
 
     # ---- validation ---------------------------------------------------
 
-    def _derived(self, symbol: str,
-                 title: str) -> tuple[re.Pattern[str] | None, str | None]:
-        """(name regex, initialism) for a symbol, cached."""
+    def _derived(self, symbol: str, title: str
+                 ) -> tuple[re.Pattern[str] | None, str | None,
+                            re.Pattern[str] | None, tuple[str, ...]]:
+        """(phrase regex, initialism, token regex, abbreviation tokens)
+        for a symbol, cached.
+
+        The token regex (F23-w1) matches ANY distinctive title token as
+        a word; tokens of 8+ letters also match as prefixes, because
+        brand extensions defeat a strict right boundary (the registered
+        UNITEDHEALTH never \b-matches a "UnitedHealthcare" story).
+        Abbreviation tokens are the 7+-letter distinctive tokens that a
+        standalone story word may shorten ("Citi" for CITIGROUP).
+        """
         if symbol in self._rx:
             return self._rx[symbol]
         phrase = name_phrase(title)
@@ -208,7 +270,14 @@ class TickerNameValidator:
         if phrase:
             parts = [re.escape(p) for p in phrase.split()]
             rx = re.compile(r"\b" + r"\W+".join(parts) + r"\b")
-        derived = (rx, initialism(title))
+        tokens = distinctive_tokens(title)
+        token_rx = None
+        if tokens:
+            alts = [re.escape(t) + (r"\w*" if len(t) >= 8 else r"\b")
+                    for t in tokens]
+            token_rx = re.compile(r"\b(?:" + "|".join(alts) + ")")
+        abbrev = tuple(t for t in tokens if len(t) >= 7)
+        derived = (rx, initialism(title), token_rx, abbrev)
         self._rx[symbol] = derived
         return derived
 
@@ -221,14 +290,31 @@ class TickerNameValidator:
             return "unknown"
 
         title = self._names.get(sym)
-        rx, initials = self._derived(sym, title) if title else (None, None)
-        if rx is not None:
+        rx, initials, token_rx, abbrev = (
+            self._derived(sym, title) if title else (None, None, None, ()))
+        if rx is not None or token_rx is not None:
             lowered = text.lower()
             # Possessives defeat a plain word-boundary match ("McDonald's"
             # vs the registered MCDONALDS CORP), so try both variants.
             stripped = lowered.replace("'", "").replace("’", "")
-            if rx.search(lowered) or rx.search(stripped):
+            if rx is not None and (rx.search(lowered) or rx.search(stripped)):
                 return "name"
+            # F23-w1: any distinctive token of the registered title.
+            if token_rx is not None and (token_rx.search(lowered)
+                                         or token_rx.search(stripped)):
+                return "name"
+            # F23-w1: press abbreviation - a standalone story word that
+            # is a prefix (4+ chars, not itself a common word) of a long
+            # distinctive token: "Citi" satisfies CITIGROUP. The reverse
+            # direction is deliberately absent, so "SpaceX" still cannot
+            # satisfy a title token "spac".
+            if abbrev:
+                words = set(re.findall(r"[a-z0-9]+", stripped))
+                for token in abbrev:
+                    if any(len(w) >= 4 and w not in _ABBREV_STOP
+                           and len(w) < len(token) and token.startswith(w)
+                           for w in words):
+                        return "name"
 
         esc = re.escape(sym)
         if re.search(rf"\${esc}\b", text):
@@ -248,6 +334,6 @@ class TickerNameValidator:
                 and re.search(rf"\b{esc}\b", text)):
             return "ticker"
 
-        if rx is None:
+        if rx is None and token_rx is None:
             return "unknown"
         return "mismatch"

@@ -43,6 +43,7 @@ from rapidfuzz import fuzz
 
 from alpha_council.alpaca.rest_client import AlpacaError, AlpacaRestClient
 from alpha_council.db.engine import Database
+from alpha_council.intelligence.vendors import VendorNewsClient, VendorNewsError
 from alpha_council.models.enums import Direction, SourceTier
 from alpha_council.models.intelligence import IntelligenceEvent, IntelligenceItem
 from alpha_council.utils.ids import content_hash, new_uuid
@@ -134,6 +135,10 @@ class NewsStats:
     validation_rejected: int = 0
     validation_unknown: int = 0
     rejected_examples: list[str] = field(default_factory=list)
+    # C (2026-12-18): items fetched per source and vendor sweep failures,
+    # so INTEL_COLLECTED shows at a glance which lanes supplied the scan.
+    by_source: dict[str, int] = field(default_factory=dict)
+    vendor_errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -144,6 +149,8 @@ class NewsStats:
             "validation_rejected": self.validation_rejected,
             "validation_unknown": self.validation_unknown,
             "rejected_examples": list(self.rejected_examples),
+            "by_source": dict(self.by_source),
+            "vendor_errors": list(self.vendor_errors),
             "by_type": dict(sorted(self.by_type.items(),
                                    key=lambda kv: -kv[1])),
         }
@@ -226,8 +233,8 @@ def resolve_direction(headline_dir: Direction, headline_conf: float,
 # normalization and clustering
 # ======================================================================
 
-def normalize(raw: dict[str, Any], now: datetime | None = None
-              ) -> IntelligenceItem | None:
+def normalize(raw: dict[str, Any], now: datetime | None = None,
+              source_id: str = SOURCE_ID) -> IntelligenceItem | None:
     headline = (raw.get("headline") or "").strip()
     if not headline:
         return None
@@ -238,7 +245,7 @@ def normalize(raw: dict[str, Any], now: datetime | None = None
 
     return IntelligenceItem(
         item_id=f"news_{new_uuid()[:12]}",
-        source_id=SOURCE_ID,
+        source_id=source_id,
         source_native_id=str(raw.get("id") or "") or None,
         source_tier=publisher_tier(publisher),
         retrieved_at=now or utc_now(),
@@ -310,13 +317,17 @@ class NewsIntelligence:
     """Fetches, scores, and persists news events for the EVENT track."""
 
     def __init__(self, api: AlpacaRestClient, db: Database,
-                 config: dict[str, Any], validator: Any = None):
+                 config: dict[str, Any], validator: Any = None,
+                 vendors: Sequence[VendorNewsClient] | None = None):
         self.api = api
         self.db = db
         self.config = config
         # F23a: optional TickerNameValidator. None = guard off (tests,
         # one-off scripts); the live desk wires one in run_alpha_council.
         self.validator = validator
+        # C (2026-12-18): independent vendor adapters feeding the same
+        # pipeline. Empty = Alpaca-only, exactly the pre-C desk.
+        self.vendors = list(vendors or [])
         self.weights = config.get("catalyst_weights", {
             "materiality": 0.30, "freshness": 0.20,
             "source_reliability": 0.20, "market_confirmation": 0.15,
@@ -352,15 +363,18 @@ class NewsIntelligence:
         now = now or utc_now()
         price_returns = price_returns or {}
         self.stats = NewsStats()
+        since = now - timedelta(hours=lookback_hours)
 
+        # An Alpaca outage no longer empties the sweep (C, 2026-12-18):
+        # the whole point of a second vendor is that one provider's
+        # failure costs one lane, never the catalyst supply.
+        raw: list[dict[str, Any]] = []
         try:
-            raw = await self.api.get_news(
-                list(symbols), now - timedelta(hours=lookback_hours), now,
-                limit=50)
+            raw = await self.api.get_news(list(symbols), since, now,
+                                          limit=50)
         except AlpacaError as exc:
             await self.db.log_event("WARN", "news", "NEWS_FETCH_FAILED",
                                     str(exc)[:300])
-            return {}
 
         if market_wide:
             try:
@@ -374,8 +388,29 @@ class NewsIntelligence:
                 await self.db.log_event(
                     "WARN", "news", "NEWS_SWEEP_FAILED", str(exc)[:300])
 
-        self.stats.fetched = len(raw)
         items = [i for i in (normalize(r, now) for r in raw) if i]
+        self.stats.by_source[SOURCE_ID] = len(items)
+
+        for vendor in self.vendors:
+            if vendor.dead:
+                continue
+            try:
+                vraw = await vendor.fetch(symbols, since, now, market_wide)
+            except VendorNewsError as exc:
+                self.stats.vendor_errors.append(str(exc)[:160])
+                await self.db.log_event(
+                    "WARN", "news",
+                    "VENDOR_NEWS_DISABLED" if vendor.dead
+                    else "VENDOR_NEWS_FAILED", str(exc)[:300])
+                continue
+            vitems = [i for i in
+                      (normalize(r, now, source_id=vendor.source_id)
+                       for r in vraw) if i]
+            self.stats.by_source[vendor.source_id] = len(vitems)
+            items.extend(vitems)
+
+        self.stats.fetched = len(raw) + sum(
+            n for s, n in self.stats.by_source.items() if s != SOURCE_ID)
         self.stats.normalized = len(items)
         if not items:
             return {}
@@ -398,7 +433,13 @@ class NewsIntelligence:
             has_tier1 = any(i.source_tier is SourceTier.TIER_1_PRIMARY
                             for i in members)
 
-            for symbol in primary.symbols:
+            # C (2026-12-18): the UNION of member tags, not the primary's
+            # alone. With multiple sources the earliest copy may carry the
+            # thinnest tagging (fiscal.ai: single-symbol; Finnhub general:
+            # none); a later copy's curated multi-ticker tags are evidence
+            # the F23a guard still vets per symbol.
+            tagged = sorted({s for m in members for s in m.symbols})
+            for symbol in tagged:
                 if symbol not in requested and not include_offcore:
                     continue
                 # F23a: a story that never references the tagged company
@@ -491,12 +532,18 @@ class NewsIntelligence:
     # ---- persistence -------------------------------------------------
 
     async def _persist_items(self, items: Sequence[IntelligenceItem]) -> None:
-        await self.db.execute(
-            "INSERT OR IGNORE INTO source_registry(source_id, name, domain, "
-            "source_type, tier, base_reliability, collector, enabled, "
-            "config_json, created_at) VALUES(?,?,?,?,?,?,?,1,'{}',?)",
-            (SOURCE_ID, "Alpaca News", "alpaca.markets", "news_aggregator",
-             "TIER_2_MAJOR_NEWS", 85.0, "alpaca_news", iso_utc()))
+        registry = {SOURCE_ID: ("Alpaca News", "alpaca.markets")}
+        registry.update({v.source_id: (v.display_name, v.domain)
+                         for v in self.vendors})
+        for source_id in sorted({i.source_id for i in items}):
+            name, domain = registry.get(source_id, (source_id, ""))
+            await self.db.execute(
+                "INSERT OR IGNORE INTO source_registry(source_id, name, "
+                "domain, source_type, tier, base_reliability, collector, "
+                "enabled, config_json, created_at) "
+                "VALUES(?,?,?,?,?,?,?,1,'{}',?)",
+                (source_id, name, domain, "news_aggregator",
+                 "TIER_2_MAJOR_NEWS", 85.0, source_id, iso_utc()))
 
         # INSERT OR IGNORE silently drops a row whose (source_id,
         # content_hash) already exists, which would leave an event pointing
