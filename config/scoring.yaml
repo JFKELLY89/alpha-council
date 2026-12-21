@@ -57,6 +57,12 @@ discovery:
   #     injects off-universe filers with material 8-Ks. Knobs under sec:.
   ticker_validation_enabled: true
   sec_global_injection_enabled: true
+  # Premarket sweep (2026-12-21, operator-approved): one collect pass
+  # (Alpaca + vendor news + EDGAR global) inside the 08:45 brief job,
+  # BEFORE the brief composes, so its "overnight events" section sees
+  # the actual overnight instead of yesterday's last scan (nothing else
+  # writes intelligence_events between 15:20 and 09:40).
+  premarket_sweep_enabled: true
 
   # Stage-0 must never fetch chains or call an LLM.
   stage0_forbid_option_chain: true

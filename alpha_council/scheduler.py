@@ -242,6 +242,57 @@ class TradingSession:
         await self.log("INFO", "DISCOVERY_REFRESH",
                        "screener entitlements probed", result)
 
+    async def premarket_intel_sweep(self) -> None:
+        """Pre-brief overnight collection (operator-approved 2026-12-21).
+
+        The 08:45 brief reads intelligence_events, but events are only
+        written during scans and scans only run market hours, so the
+        brief's "overnight" section was really yesterday afternoon's
+        tape - nothing enters the DB between the 15:20 scan and 09:40.
+        One collect pass before the brief fills that gap: Alpaca news +
+        the vendor lanes + the market-wide EDGAR 8-K feed, persisted
+        exactly as a scan's intel phase would persist them. No scoring,
+        no funnel, no injections - the 09:40 scan stays the first full
+        look; the brief just stops being a session stale on news.
+        """
+        disc = self.config.get("discovery", {})
+        if not bool(disc.get("premarket_sweep_enabled", True)):
+            return
+        if self.news is None:
+            return
+        now = utc_now()
+        try:
+            symbols = await self.scanner.discovery.refresh(now=now)
+        except Exception as exc:  # noqa: BLE001 - market-wide still works
+            await self.log("WARN", "PREMARKET_SWEEP_UNIVERSE_FAILED",
+                           str(exc)[:160])
+            symbols = []
+        try:
+            events = await self.news.collect(
+                list(symbols),
+                lookback_hours=int(disc.get("news_lookback_hours", 18)),
+                now=now, include_offcore=True, market_wide=True)
+            n_news = sum(len(v) for v in events.values())
+            stats = {**self.news.stats.as_dict(),
+                     "symbols_swept": len(symbols)}
+        except Exception as exc:  # noqa: BLE001 - the brief survives
+            await self.log("WARN", "PREMARKET_SWEEP_FAILED", str(exc)[:200])
+            return
+        n_sec = 0
+        if self.sec is not None and disc.get("sec_global_injection_enabled",
+                                             False):
+            try:
+                g_events, _ = await self.sec.collect_global(
+                    list(symbols), price_returns={}, now=now)
+                n_sec = sum(len(v) for v in g_events.values())
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "PREMARKET_SWEEP_SEC_FAILED",
+                               str(exc)[:160])
+        await self.log(
+            "INFO", "PREMARKET_SWEEP",
+            f"{n_news} news event(s) + {n_sec} filing event(s) persisted "
+            "ahead of the brief", {**stats, "sec_events": n_sec})
+
     async def premarket_brief(self) -> None:
         """v2.5 §8: one session-context call. Context only, never scoring.
 
@@ -251,6 +302,10 @@ class TradingSession:
         if self.premarket is None:
             return
         await self.morning_reset()
+        # 2026-12-21: fill intelligence_events with the actual overnight
+        # before the brief reads them. Failures inside degrade the brief's
+        # context, never block it.
+        await self.premarket_intel_sweep()
         try:
             brief = await self.premarket.daily_brief(
                 session_id=self.summary.session_id)

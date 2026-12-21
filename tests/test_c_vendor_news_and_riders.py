@@ -546,6 +546,129 @@ async def test_sub_delta_improvement_still_skipped():
     assert seats == []
 
 
+# ======================================================================
+# Premarket sweep (2026-12-21) - the brief sees the actual overnight
+# ======================================================================
+
+class SweepNews:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.calls: list[list[str]] = []
+        self.stats = SimpleNamespace(as_dict=lambda: {"events": 2})
+
+    async def collect(self, symbols, lookback_hours=18, now=None,
+                      include_offcore=True, market_wide=False, **kw):
+        if self.fail:
+            raise RuntimeError("vendor exploded")
+        self.calls.append(list(symbols))
+        return {"ACME": [1, 2]}
+
+
+class SweepSec:
+    def __init__(self):
+        self.called = 0
+
+    async def collect_global(self, symbols, price_returns=None, now=None):
+        self.called += 1
+        return {"NEWCO": [1]}, {"injectable": set()}
+
+
+def _sweep_session(news=None, sec=None, refresh_fail=False,
+                   sweep_enabled=True, brief=None):
+    order: list[str] = []
+    logged: list[tuple[str, str]] = []
+
+    async def log(level, event_type, message, context=None):
+        logged.append((event_type, message))
+
+    async def morning_reset():
+        order.append("reset")
+
+    async def refresh(now=None):
+        if refresh_fail:
+            raise RuntimeError("screeners down")
+        order.append("refresh")
+        return ["AAPL", "NVDA"]
+
+    class Premarket:
+        async def daily_brief(self, session_id=""):
+            order.append("daily_brief")
+            return brief
+
+    fake = SimpleNamespace(
+        config={"discovery": {"premarket_sweep_enabled": sweep_enabled,
+                              "news_lookback_hours": 18,
+                              "sec_global_injection_enabled": sec is not None}},
+        news=news, sec=sec,
+        scanner=SimpleNamespace(discovery=SimpleNamespace(refresh=refresh)),
+        premarket=Premarket(),
+        summary=SimpleNamespace(session_id="sess_test"),
+        session_briefing=None,
+        morning_reset=morning_reset, log=log)
+    fake.premarket_intel_sweep = (
+        lambda: TradingSession.premarket_intel_sweep(fake))
+    fake._order = order
+    fake._logged = logged
+    if news is not None:
+        real_collect = news.collect
+
+        async def tracked_collect(*a, **kw):
+            order.append("sweep_collect")
+            return await real_collect(*a, **kw)
+        news.collect = tracked_collect
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_sweep_runs_before_the_brief_composes():
+    news = SweepNews()
+    fake = _sweep_session(news=news)
+    await TradingSession.premarket_brief(fake)
+    assert "sweep_collect" in fake._order and "daily_brief" in fake._order
+    assert (fake._order.index("sweep_collect")
+            < fake._order.index("daily_brief"))
+    assert any(e == "PREMARKET_SWEEP" and "2 news event(s)" in m
+               for e, m in fake._logged)
+
+
+@pytest.mark.asyncio
+async def test_sweep_failure_never_blocks_the_brief():
+    fake = _sweep_session(news=SweepNews(fail=True))
+    await TradingSession.premarket_brief(fake)
+    assert any(e == "PREMARKET_SWEEP_FAILED" for e, _ in fake._logged)
+    assert "daily_brief" in fake._order
+
+
+@pytest.mark.asyncio
+async def test_sweep_disabled_by_config_skips_collect():
+    news = SweepNews()
+    fake = _sweep_session(news=news, sweep_enabled=False)
+    await TradingSession.premarket_brief(fake)
+    assert "sweep_collect" not in fake._order
+    assert "daily_brief" in fake._order
+
+
+@pytest.mark.asyncio
+async def test_sweep_universe_failure_falls_back_to_market_wide():
+    news = SweepNews()
+    fake = _sweep_session(news=news, refresh_fail=True)
+    await TradingSession.premarket_brief(fake)
+    assert news.calls == [[]]       # swept market-wide with no symbols
+    assert any(e == "PREMARKET_SWEEP_UNIVERSE_FAILED"
+               for e, _ in fake._logged)
+    assert any(e == "PREMARKET_SWEEP" for e, _ in fake._logged)
+
+
+@pytest.mark.asyncio
+async def test_sweep_includes_edgar_global_lane():
+    news, sec = SweepNews(), SweepSec()
+    fake = _sweep_session(news=news, sec=sec)
+    await TradingSession.premarket_brief(fake)
+    assert sec.called == 1
+    assert any(e == "PREMARKET_SWEEP" and "1 filing event(s)" in m
+               for e, m in fake._logged)
+
+
 @pytest.mark.asyncio
 async def test_stock_sleeve_cooldown_is_directional_too():
     class SleeveDb:
