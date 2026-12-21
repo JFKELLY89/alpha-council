@@ -170,7 +170,9 @@ def test_polygon_fetch_parses_and_caps_tickers():
     }]}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "api.polygon.io"
+        # Polygon rebranded to Massive; the adapter must call the host
+        # new keys are issued against.
+        assert request.url.host == "api.massive.com"
         assert request.headers["Authorization"] == "Bearer pk"
         assert request.url.params["limit"] == "100"
         return httpx.Response(200, json=rows)

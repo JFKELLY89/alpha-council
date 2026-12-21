@@ -26,8 +26,10 @@ dies exactly like fiscal.ai's do.
 
   FINNHUB  (FINNHUB_API_KEY)  ~60 req/min free. Per-symbol company
            news, capped and paced, plus one market-wide general sweep.
-  POLYGON  (POLYGON_API_KEY)  ~5 req/min free. One global pull per
-           sweep; items arrive with curated multi-ticker tags.
+  POLYGON  (POLYGON_API_KEY)  now branded Massive (massive.com); Stocks
+           Basic is $0, 5 req/min, news endpoint included, updated
+           hourly. One global pull per sweep; items arrive with curated
+           multi-ticker tags.
 
 Adapters emit Alpaca-news-shaped raw dicts (headline/summary/source/
 created_at/url/symbols) so NewsIntelligence.normalize() needs no vendor
@@ -45,7 +47,12 @@ from typing import Any, Sequence
 import httpx
 
 FINNHUB_BASE = "https://finnhub.io/api/v1"
-POLYGON_BASE = "https://api.polygon.io"
+# Polygon.io rebranded to Massive (verified 2026-12-21: polygon.io
+# redirects to massive.com; docs give api.massive.com with the same
+# /v2/reference/news shape). Keys issued today are documented against
+# the new host only. Provider name and env var stay "polygon" - the
+# operator-facing paper trail (week review §4, C doc) uses that name.
+POLYGON_BASE = "https://api.massive.com"
 
 
 class VendorNewsError(RuntimeError):
