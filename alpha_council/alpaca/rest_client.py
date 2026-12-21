@@ -346,6 +346,12 @@ class AlpacaRestClient:
     async def get_account(self) -> dict[str, Any]:
         return await self._get(f"{self.trade_base}/v2/account")
 
+    async def list_positions(self) -> list[dict[str, Any]]:
+        result = await self._get(f"{self.trade_base}/v2/positions")
+        if isinstance(result, dict):
+            result = result.get("positions", [])
+        return result if isinstance(result, list) else []
+
     async def assert_account_identity(self, expected_last4: str) -> str:
         """Fail hard if the broker-reported account is not the expected one.
 

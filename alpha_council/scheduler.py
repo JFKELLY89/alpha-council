@@ -138,6 +138,7 @@ class TradingSession:
                  premarket: Any = None,
                  priors: Any = None,
                  sleeves: Any = None,
+                 morning_email: Any = None,
                  max_trades: int | None = None, dry_run: bool = False):
         self.db = db
         self.scanner = scanner
@@ -158,6 +159,7 @@ class TradingSession:
         self.premarket = premarket
         self.priors = priors
         self.sleeves = sleeves
+        self.morning_email = morning_email
         self._account_equity = 0.0      # whole-account, pre-sleeve-adjust
         self._sleeve_pnl_total = 0.0
         self.session_briefing: str | None = None
@@ -306,17 +308,26 @@ class TradingSession:
         # before the brief reads them. Failures inside degrade the brief's
         # context, never block it.
         await self.premarket_intel_sweep()
+        brief = None
         try:
             brief = await self.premarket.daily_brief(
                 session_id=self.summary.session_id)
         except Exception as exc:  # noqa: BLE001 - normal scan continues
             await self.log("WARN", "PREMARKET_FAILED", str(exc)[:200])
-            return
         if brief is not None:
             self.session_briefing = brief.as_context()
             await self.log("INFO", "PREMARKET_BRIEF",
                            f"{brief.session_bias}, "
                            f"confidence {brief.confidence:.2f}")
+        # 2026-12-21: the operator's morning email, built on the brief
+        # (or without one when generation failed). Reporting-only; its
+        # own run() never raises, but belt-and-braces here anyway.
+        if self.morning_email is not None:
+            try:
+                await self.morning_email.run(brief)
+            except Exception as exc:  # noqa: BLE001
+                await self.log("WARN", "MORNING_EMAIL_FAILED",
+                               str(exc)[:200])
 
     async def _councils_remaining_today(self) -> int:
         """Enforce the tier's max_councils_per_day, which nothing did.

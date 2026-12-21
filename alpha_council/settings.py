@@ -86,6 +86,15 @@ class Settings(BaseSettings):
     finnhub_api_key: SecretStr = SecretStr("")
     polygon_api_key: SecretStr = SecretStr("")
 
+    # ---- morning email (2026-12-21) ----
+    # Delivery (a): SMTP with an app password (Gmail pattern). All empty =
+    # email lane off; the HTML copy under reports/morning/ still writes.
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    morning_email_to: str = ""
+
     # ------------------------------------------------------------------
     # validators
     # ------------------------------------------------------------------
@@ -170,6 +179,11 @@ class Settings(BaseSettings):
     def has_polygon(self) -> bool:
         return bool(self.polygon_api_key.get_secret_value())
 
+    def has_smtp(self) -> bool:
+        return bool(self.smtp_user
+                    and self.smtp_password.get_secret_value()
+                    and self.morning_email_to)
+
     # ------------------------------------------------------------------
     # safety
     # ------------------------------------------------------------------
@@ -204,6 +218,7 @@ class Settings(BaseSettings):
             "anthropic_key": "present" if self.has_anthropic() else "missing",
             "finnhub_key": "present" if self.has_finnhub() else "missing",
             "polygon_key": "present" if self.has_polygon() else "missing",
+            "smtp": "configured" if self.has_smtp() else "missing",
             "sec_user_agent": self.sec_user_agent,
         }
 

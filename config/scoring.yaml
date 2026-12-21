@@ -111,6 +111,19 @@ vendor_news:
   polygon:
     limit: 100                  # one global pull per sweep (~5 req/min tier)
 
+# Morning email (2026-12-21, operator-approved): the 08:45 brief turned
+# into a plain-English email. Every number computed in code; one LLM
+# call writes prose only (models.morning_email). Delivery: SMTP when
+# .env has SMTP_USER/SMTP_PASSWORD/MORNING_EMAIL_TO (Gmail app-password
+# pattern), plus always an HTML copy under reports/morning/ and an
+# optional Windows toast. Reporting-only: failures WARN, never block.
+morning_email:
+  enabled: true
+  mover_threshold_pct: 2.0      # holdings worth calling out premarket
+  max_headlines: 4              # holdings-in-the-news cap
+  drift_nudge_pct: 5.0          # ETF sleeve drift (pct points) that earns a nudge
+  toast_enabled: true
+
 fast_score_weights:
   directional_conviction: 0.30         # abs(Momentum - 50) * 2
   relative_volume: 0.25
@@ -558,6 +571,7 @@ models:
   scenario_generator:  {provider: openai,    model: gpt-5.6-sol,     reasoning: medium, evidence_cap_tokens: 3500}
   lessons:             {provider: openai,    model: gpt-5.6-sol,     reasoning: high,   evidence_cap_tokens: 12000}
   briefing:            {provider: openai,    model: gpt-5.6-sol,     reasoning: medium, evidence_cap_tokens: 6000}
+  morning_email:       {provider: openai,    model: gpt-5.6-sol,     reasoning: low,    evidence_cap_tokens: 4000}
   alpha_evolution:     {provider: openai,    model: gpt-5.6-sol,     reasoning: high,   evidence_cap_tokens: 10000}
 
 model_prices:                      # USD per million tokens

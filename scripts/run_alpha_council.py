@@ -48,6 +48,9 @@ from alpha_council.agents.budget import BudgetManager, unpriced_models  # noqa: 
 from alpha_council.agents.council import Council  # noqa: E402
 from alpha_council.agents.llm import AnthropicClient, OpenAIClient  # noqa: E402
 from alpha_council.agents.premarket import PreMarketStrategist  # noqa: E402
+from alpha_council.reporting.morning_email import (  # noqa: E402
+    MorningEmailService,
+)
 from alpha_council.alpaca.market_data import MarketDataService  # noqa: E402
 from alpha_council.alpaca.mcp_client import AlpacaMCPClient, ControlPlane  # noqa: E402
 from alpha_council.alpaca.rest_client import AlpacaRestClient  # noqa: E402
@@ -395,6 +398,20 @@ async def run(args: argparse.Namespace) -> int:
             openai_client, db, market, scoring,
             blackouts=load_blackouts(calendar), champion_id=champion_id)
 
+        # Morning email (2026-12-21): the brief, translated for the
+        # operator's inbox. SMTP creds live in .env; without them the
+        # HTML copy still lands in reports\morning.
+        morning_email = None
+        if scoring.get("morning_email", {}).get("enabled", True):
+            morning_email = MorningEmailService(
+                openai_client, db, market, api, scoring, settings)
+            smtp_state = ("SMTP configured" if settings.has_smtp()
+                          else "no SMTP creds - local HTML copy only")
+            say(f"  morning email    : enabled ({smtp_state})")
+            await db.log_event(
+                "INFO", "reporting", "MORNING_EMAIL_STATUS",
+                f"enabled; {smtp_state}; fires with the 08:45 brief")
+
         evolution = None
         if evo_cfg.get("enabled", True):
             evolution = EvolutionService(
@@ -433,7 +450,7 @@ async def run(args: argparse.Namespace) -> int:
             universe_config=universe_cfg, news=news, sec=sec,
             rejected_shadows=rejected_shadows,
             evolution=evolution, premarket=premarket, priors=priors,
-            sleeves=sleeves,
+            sleeves=sleeves, morning_email=morning_email,
             max_trades=args.max_trades, dry_run=args.dry_run)
 
         await db.log_event(

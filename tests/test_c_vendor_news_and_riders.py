@@ -160,7 +160,8 @@ def test_finnhub_normalize_shapes_alpaca_raw():
     assert c._normalize({"headline": ""}, default_symbol="X") is None
 
 
-def test_polygon_fetch_parses_and_caps_tickers():
+@pytest.mark.asyncio
+async def test_polygon_fetch_parses_and_caps_tickers():
     rows = {"results": [{
         "id": "abc", "title": "Mega roundup: 12 stocks to watch",
         "description": "...", "published_utc": "2026-12-18T14:00:00Z",
@@ -180,15 +181,14 @@ def test_polygon_fetch_parses_and_caps_tickers():
     c = PolygonNewsClient("pk", {"limit": 100, "max_symbols_per_item": 8})
     c._client = lambda headers: httpx.AsyncClient(  # type: ignore
         transport=httpx.MockTransport(handler), headers=headers)
-    import asyncio
-    raw = asyncio.get_event_loop().run_until_complete(
-        c.fetch(["AAPL"], NOW - timedelta(hours=18), NOW, True))
+    raw = await c.fetch(["AAPL"], NOW - timedelta(hours=18), NOW, True)
     assert len(raw) == 1
     assert raw[0]["symbols"] == [f"S{i}" for i in range(8)]
     assert raw[0]["source"] == "Zacks"
 
 
-def test_finnhub_fetch_caps_and_paces_symbols():
+@pytest.mark.asyncio
+async def test_finnhub_fetch_caps_and_paces_symbols():
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -206,9 +206,8 @@ def test_finnhub_fetch_caps_and_paces_symbols():
                                  "general_sweep": True})
     c._client = lambda headers: httpx.AsyncClient(  # type: ignore
         transport=httpx.MockTransport(handler), headers=headers)
-    import asyncio
-    raw = asyncio.get_event_loop().run_until_complete(
-        c.fetch(["AAA", "BBB", "CCC"], NOW - timedelta(hours=18), NOW, True))
+    raw = await c.fetch(["AAA", "BBB", "CCC"],
+                        NOW - timedelta(hours=18), NOW, True)
     assert calls == ["AAA", "BBB", "GENERAL"]     # capped at 2 + sweep
     assert [r["symbols"] for r in raw] == [["AAA"], ["BBB"]]
 
@@ -603,7 +602,7 @@ def _sweep_session(news=None, sec=None, refresh_fail=False,
         scanner=SimpleNamespace(discovery=SimpleNamespace(refresh=refresh)),
         premarket=Premarket(),
         summary=SimpleNamespace(session_id="sess_test"),
-        session_briefing=None,
+        session_briefing=None, morning_email=None,
         morning_reset=morning_reset, log=log)
     fake.premarket_intel_sweep = (
         lambda: TradingSession.premarket_intel_sweep(fake))
