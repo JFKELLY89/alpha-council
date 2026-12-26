@@ -617,6 +617,20 @@ schedule:
   scan_warn_seconds: 420
   sec_poll_seconds: 90
   news_poll_seconds: 60
+  # F25 (2026-12-26): the pulse. The event loop rewrites the beacon every
+  # tick so the launcher guard can tell a wedged loop from a healthy one;
+  # a tick arriving > wake_gap_seconds late means Modern Standby froze
+  # the loop, and the thaw handler re-runs what the misfire grace
+  # skipped (brief chain once per day, discovery + one scan when the
+  # market is open and the next cron slot is > min-lead away).
+  pulse:
+    enabled: true
+    tick_seconds: 60
+    wake_gap_seconds: 300
+    beacon_path: data/scheduler_heartbeat.txt
+    # scan_budget is 15 min; a catch-up scan only starts when the next
+    # cron slot is beyond it, so two scans can never overlap.
+    catchup_scan_min_lead_minutes: 16
   lessons_et: "16:15"
 
 # ----------------------------------------------------------------------

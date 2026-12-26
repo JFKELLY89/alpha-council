@@ -88,10 +88,17 @@ from alpha_council.quant.scanner import FunnelScanner  # noqa: E402
 from alpha_council.sleeves import SleeveManager  # noqa: E402
 from alpha_council.risk.constitution import RiskConstitution, load_blackouts  # noqa: E402
 from alpha_council.scheduler import (  # noqa: E402
+    MISFIRE_GRACE,
     SchedulerConfig,
     TradingSession,
     build_scheduler,
 )
+from alpha_council.liveness import (  # noqa: E402
+    PulseConfig,
+    SchedulerPulse,
+    make_missed_listener,
+)
+from apscheduler.events import EVENT_JOB_MISSED  # noqa: E402
 from alpha_council.settings import get_settings, load_yaml  # noqa: E402
 from alpha_council.utils.time import (  # noqa: E402
     et_now,
@@ -453,6 +460,19 @@ async def run(args: argparse.Namespace) -> int:
             sleeves=sleeves, morning_email=morning_email,
             max_trades=args.max_trades, dry_run=args.dry_run)
 
+        # F25: if the launcher replaced a wedged desk, surface its note
+        # in the DB where reviews will see it, not just in task output.
+        crumb = Path("data/guard_replaced.txt")
+        if crumb.exists():
+            try:
+                note = crumb.read_text(encoding="utf-8").strip()
+                await db.log_event(
+                    "WARN", "run_alpha_council", "GUARD_REPLACED",
+                    f"launcher replaced a wedged desk: {note}"[:400], None)
+                crumb.unlink()
+            except OSError:
+                pass
+
         await db.log_event(
             "INFO", "run_alpha_council", "SESSION_STARTED",
             f"dry_run={args.dry_run} max_trades={args.max_trades}",
@@ -485,6 +505,30 @@ async def run(args: argparse.Namespace) -> int:
         for job in sorted(scheduler.get_jobs(), key=lambda j: j.id):
             say(f"  {job.id:<22} next {job.next_run_time}")
 
+        # F25: the pulse - a beacon the launcher guard can trust, thaw
+        # detection for Modern Standby freezes, and catch-up of the jobs
+        # the misfire policy skips at wake. JOB_MISSED goes to the DB so
+        # the next silent week needs no stderr autopsy.
+        pulse: SchedulerPulse | None = None
+        pulse_task: asyncio.Task[None] | None = None
+        pulse_cfg = PulseConfig.from_config(scoring)
+        if pulse_cfg.enabled:
+            pulse = SchedulerPulse(session, db, sched_cfg, pulse_cfg)
+            pulse_task = asyncio.create_task(pulse.run(),
+                                             name="scheduler_pulse")
+            scheduler.add_listener(
+                make_missed_listener(db, asyncio.get_running_loop(),
+                                     MISFIRE_GRACE),
+                EVENT_JOB_MISSED)
+        pulse_status = (
+            f"beacon {pulse_cfg.beacon_path} every "
+            f"{pulse_cfg.tick_seconds}s; thaw catch-up armed "
+            f"(gap > {pulse_cfg.wake_gap_seconds}s)"
+            if pulse_cfg.enabled else "disabled")
+        say(f"  pulse: {pulse_status}")
+        await db.log_event("INFO", "run_alpha_council",
+                           "SCHEDULER_PULSE_STATUS", pulse_status, None)
+
         say("")
         say("  Running. Ctrl-C to stop.")
         say("  Dashboard: uv run streamlit run dashboard/app.py")
@@ -510,6 +554,10 @@ async def run(args: argparse.Namespace) -> int:
         finally:
             rule("SHUTDOWN")
             scheduler.shutdown(wait=False)
+            if pulse is not None:
+                pulse.stop()
+            if pulse_task is not None:
+                pulse_task.cancel()
 
             # Never leave a working order behind on shutdown.
             try:
