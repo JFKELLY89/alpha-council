@@ -26,6 +26,7 @@ from dashboard.tabs import (
     execution_quality,
     gate_lab,
     scanner,
+    supply,
 )
 
 
@@ -68,6 +69,7 @@ def main() -> None:
 
     labels = [
         "Command Center",
+        "Intel Supply",
         "Discovery Funnel",
         "Scanner",
         "Council Decision",
@@ -79,6 +81,7 @@ def main() -> None:
     ]
     renderers = [
         command_center.render,
+        supply.render,
         discovery.render,
         scanner.render,
         council.render,

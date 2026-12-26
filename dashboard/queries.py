@@ -1256,3 +1256,78 @@ LIMIT 1
 @st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_latest_premarket_brief(database_path: str | Path) -> pd.DataFrame:
     return _read_frame(database_path, _PREMARKET_BRIEF_SQL)
+
+
+# ---------------------------------------------------------------------------
+# Intel Supply & Ops (the Dec 2026 upgrade wave)
+# ---------------------------------------------------------------------------
+
+
+def _in_clause(event_types: tuple[str, ...]) -> tuple[str, dict[str, str]]:
+    """Named placeholders for an IN (...) over code-supplied event types."""
+    placeholders = ", ".join(f":t{index}" for index in range(len(event_types)))
+    return placeholders, {f"t{index}": name
+                          for index, name in enumerate(event_types)}
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def get_events_of_types(
+    database_path: str | Path,
+    event_types: tuple[str, ...],
+    since_utc: str,
+    limit: int = 400,
+) -> pd.DataFrame:
+    """System events of the given types since a UTC ISO bound, newest first."""
+    placeholders, params = _in_clause(event_types)
+    sql = f"""
+SELECT occurred_at, level, event_type, message, context_json
+FROM system_events
+WHERE event_type IN ({placeholders})
+  AND occurred_at >= :since
+ORDER BY occurred_at DESC
+LIMIT :limit
+"""
+    return _read_frame(
+        database_path, sql, {**params, "since": since_utc, "limit": limit}
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def get_latest_events(
+    database_path: str | Path, event_types: tuple[str, ...]
+) -> pd.DataFrame:
+    """The most recent row of each given event type (types with no rows are absent)."""
+    placeholders, params = _in_clause(event_types)
+    sql = f"""
+SELECT event_type, occurred_at, level, message, context_json
+FROM system_events AS s
+WHERE event_type IN ({placeholders})
+  AND occurred_at = (
+      SELECT MAX(occurred_at) FROM system_events AS x
+      WHERE x.event_type = s.event_type
+  )
+"""
+    return _read_frame(database_path, sql, params)
+
+
+_CORROBORATION_DAILY_SQL = """
+SELECT
+    substr(created_at, 1, 10) AS day,
+    COUNT(*) AS events,
+    SUM(CASE WHEN corroboration_score >= 70 THEN 1 ELSE 0 END) AS corroborated,
+    COUNT(DISTINCT symbol) AS symbols
+FROM intelligence_events
+WHERE created_at >= :since
+GROUP BY day
+ORDER BY day
+"""
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def get_corroboration_daily(
+    database_path: str | Path, since_utc: str
+) -> pd.DataFrame:
+    """Daily intelligence-event volume and how much of it is corroborated."""
+    return _read_frame(
+        database_path, _CORROBORATION_DAILY_SQL, {"since": since_utc}
+    )
