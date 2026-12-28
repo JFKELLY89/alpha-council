@@ -236,3 +236,72 @@ class SchedulerPulse:
             "WHERE event_type = 'PREMARKET_BRIEF' AND occurred_at >= ? "
             "LIMIT 1", (start_utc,))
         return row is not None
+
+
+# ---------------------------------------------------------------------------
+# F26: the external watchdog's assessment (pure logic; scripts/watchdog.py
+# is the runner, registered as its own scheduled task so a frozen or dead
+# desk cannot silence it). F25 fixed RECOVERY; this fixes SILENCE - the
+# Dec 22-25 outage ran four days because no component's job was to scream.
+# ---------------------------------------------------------------------------
+
+WATCHDOG_FROM_ET = time(9, 55)      # first judgment after the 09:40 scan
+BEACON_STALE_SECONDS = 600.0        # same bar the launcher guard uses
+WAKE_GRACE_SECONDS = 1800.0         # a thawed/restarted desk gets 30 min
+
+
+@dataclass
+class WatchdogFinding:
+    alert: bool
+    problems: list[str]
+    note: str = ""
+
+
+def watchdog_assess(*, trading_day: bool, now_et: datetime,
+                    beacon_age_seconds: float | None,
+                    scans_today: int, email_sent_today: bool,
+                    smtp_configured: bool,
+                    seconds_since_lifecycle: float | None,
+                    alerted_today: bool) -> WatchdogFinding:
+    """Decide whether the desk's silence is a problem worth an email.
+
+    seconds_since_lifecycle: age of the newest SESSION_STARTED /
+    WAKE_RESUMED / WAKE_CATCHUP event - a desk that just started or just
+    thawed is recovering, not broken, and F25's catch-up needs minutes,
+    not an alarm.
+    """
+    if not trading_day:
+        return WatchdogFinding(False, [], "not a trading day")
+    if now_et.time() < WATCHDOG_FROM_ET:
+        return WatchdogFinding(False, [], "before the judgment window")
+    if alerted_today:
+        return WatchdogFinding(False, [], "already alerted today")
+
+    problems: list[str] = []
+    recovering = (seconds_since_lifecycle is not None
+                  and seconds_since_lifecycle < WAKE_GRACE_SECONDS)
+
+    if beacon_age_seconds is None:
+        problems.append(
+            "no scheduler beacon file - the desk has never started an "
+            "F25 lineage (or data/ is unreadable)")
+    elif beacon_age_seconds > BEACON_STALE_SECONDS:
+        problems.append(
+            f"scheduler beacon is {beacon_age_seconds / 60:.0f} minutes "
+            "old (bar: 10) - the desk loop is frozen or down")
+    elif scans_today == 0:
+        if recovering:
+            return WatchdogFinding(
+                False, [], "no scan yet but the desk started or thawed "
+                "minutes ago; catch-up is in flight")
+        problems.append(
+            "the desk loop is alive but no scan has run today - jobs are "
+            "not firing")
+
+    if (smtp_configured and not email_sent_today
+            and not problems and not recovering):
+        problems.append(
+            "no morning email went out today (the 08:45 job) while scans "
+            "are otherwise running")
+
+    return WatchdogFinding(bool(problems), problems)

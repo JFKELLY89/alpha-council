@@ -238,6 +238,10 @@ class EvidenceBuilder:
 
         if role in ("PM", "RED_TEAM"):
             s["portfolio_state"] = self.portfolio
+        # 2026-12-28: no longer hardcoded empty at the call sites - the
+        # earnings calendar now supplies CONFIRMED dated events, and the
+        # catalyst analyst needs them as much as the deciders do.
+        if role in ("PM", "RED_TEAM", "CATALYST"):
             s["scheduled_event_risk"] = self.scheduled[:5]
 
         # Hackathon review idea #2: the PM proposed with zero knowledge of

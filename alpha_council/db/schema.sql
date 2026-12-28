@@ -1038,3 +1038,53 @@ SELECT COUNT(*) AS decisions,
        ROUND(SUM(risk_constitution_value_added), 2) AS risk_total,
        ROUND(SUM(executed_pnl - gpt_original_pnl), 2) AS governance_total
 FROM decision_attribution;
+
+-- ----------------------------------------------------------------------
+-- 2026-12-28 batch: dated catalysts + the abstention ledger
+-- ----------------------------------------------------------------------
+
+-- Finnhub earnings calendar, refreshed daily by the premarket sweep.
+-- The councils' first source of CONFIRMED dated catalysts (the PM's
+-- dominant abstain reason was "no confirmed dated catalyst").
+CREATE TABLE IF NOT EXISTS earnings_calendar (
+    symbol           TEXT NOT NULL,
+    event_date       TEXT NOT NULL,          -- YYYY-MM-DD (ET session date)
+    hour             TEXT,                   -- bmo / amc / dmh / ''
+    quarter          INTEGER,
+    year             INTEGER,
+    eps_estimate     REAL,
+    revenue_estimate REAL,
+    fetched_at       TEXT NOT NULL,
+    PRIMARY KEY(symbol, event_date)
+);
+CREATE INDEX IF NOT EXISTS idx_earnings_date
+    ON earnings_calendar(event_date);
+
+-- One shadow per abstained decision (latest revision trade=0): what the
+-- council walked away from, marked off official daily closes at the 5th
+-- and 10th trading day. Measurement only - nothing trades off this.
+CREATE TABLE IF NOT EXISTS abstention_shadows (
+    shadow_id       TEXT PRIMARY KEY,
+    proposal_id     TEXT NOT NULL UNIQUE
+                        REFERENCES trade_proposals(proposal_id),
+    decision_id     TEXT NOT NULL REFERENCES decisions(decision_id),
+    symbol          TEXT NOT NULL,
+    candidate_track TEXT,
+    direction       TEXT,
+    score           REAL,
+    confidence      REAL,
+    abstain_reason  TEXT,
+    entry_timestamp TEXT NOT NULL,           -- the proposal's created_at
+    ref_price       REAL NOT NULL,           -- decision-time last_price
+    last_price      REAL,
+    last_marked_at  TEXT,
+    price_5d        REAL,
+    return_5d_pct   REAL,
+    price_10d       REAL,
+    return_10d_pct  REAL,
+    status          TEXT NOT NULL DEFAULT 'OPEN'
+                        CHECK(status IN ('OPEN','CLOSED')),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_abstention_status
+    ON abstention_shadows(status, entry_timestamp);

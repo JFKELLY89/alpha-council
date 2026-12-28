@@ -43,6 +43,7 @@ REQUIRED_TABLES = {
     "market_priors", "prior_scores", "analyst_prediction_scores",
     "sleeve_orders", "sleeve_snapshots", "sleeve_trades", "rhetoric_audits",
     "api_usage", "system_events",
+    "earnings_calendar", "abstention_shadows",
 }
 
 

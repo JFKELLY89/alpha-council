@@ -35,7 +35,7 @@ import re
 import smtplib
 import subprocess
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Sequence
@@ -131,6 +131,9 @@ class EmailFacts:
     holdings: list[str] = field(default_factory=list)
     holdings_news: list[dict[str, Any]] = field(default_factory=list)
     drift_nudge: str | None = None
+    earnings_ahead: list[dict[str, Any]] = field(default_factory=list)
+    earnings_note: str | None = None
+    dividends: list[str] = field(default_factory=list)
     later_today: list[str] = field(default_factory=list)
     jargon: tuple[str, str] = ("", "")
     bias: str = "NEUTRAL"
@@ -361,9 +364,87 @@ class MorningEmailService:
         # Sleeve drift vs configured targets.
         facts.drift_nudge = self._drift(equity_pos, facts.equity)
 
+        # 2026-12-28 riders: the earnings countdown and dividend alerts
+        # deferred from v1. Each block guards itself - a missing table or
+        # a vendor hiccup degrades one section, never the email.
+        try:
+            await self._earnings_ahead(facts, held)
+        except Exception as exc:  # noqa: BLE001
+            await self.db.log_event("INFO", "reporting",
+                                    "MORNING_EMAIL_SECTION_SKIPPED",
+                                    f"earnings: {exc}"[:160])
+        try:
+            await self._dividends(facts, held, now)
+        except Exception as exc:  # noqa: BLE001
+            await self.db.log_event("INFO", "reporting",
+                                    "MORNING_EMAIL_SECTION_SKIPPED",
+                                    f"dividends: {exc}"[:160])
+
         # Market hours quirks: early closes today and in the next days.
         facts.later_today.extend(self._calendar_notes(now))
         return facts
+
+    async def _earnings_ahead(self, facts: EmailFacts,
+                              held: Sequence[str]) -> None:
+        """Holdings reporting within 7 days + a market-wide temperature."""
+        today = to_et(utc_now()).date()
+        week = (today + timedelta(days=7)).isoformat()
+        if held:
+            marks = ",".join("?" for _ in held)
+            rows = await self.db.fetchall(
+                f"SELECT symbol, event_date, hour FROM earnings_calendar "
+                f"WHERE symbol IN ({marks}) AND event_date >= ? "
+                f"AND event_date <= ? ORDER BY event_date",
+                (*held, today.isoformat(), week))
+            from alpha_council.intelligence.earnings import HOUR_LABELS
+            for r in rows:
+                d = datetime.strptime(r["event_date"], "%Y-%m-%d").date()
+                facts.earnings_ahead.append({
+                    "symbol": r["symbol"],
+                    "date": f"{d:%A %b} {d.day}",
+                    "when": HOUR_LABELS.get(str(r.get("hour") or ""),
+                                            "time unconfirmed")})
+        counts = await self.db.fetchone(
+            "SELECT SUM(CASE WHEN event_date = ? THEN 1 ELSE 0 END) AS today,"
+            " COUNT(*) AS week FROM earnings_calendar "
+            "WHERE event_date >= ? AND event_date <= ?",
+            (today.isoformat(), today.isoformat(), week))
+        week_n = int((counts or {}).get("week") or 0)
+        if week_n:
+            today_n = int((counts or {}).get("today") or 0)
+            facts.earnings_note = (
+                f"Across the market, {today_n} compan"
+                f"{'y reports' if today_n == 1 else 'ies report'} today and "
+                f"{week_n} within the week - earnings season is the next "
+                "stretch where real news arrives on a schedule.")
+
+    async def _dividends(self, facts: EmailFacts, held: Sequence[str],
+                         now: Any) -> None:
+        """Ex-dates within 7 days for held symbols (Alpaca announcements)."""
+        if not held or not hasattr(self.api, "get_corporate_announcements"):
+            return
+        today = to_et(now).date()
+        rows = await self.api.get_corporate_announcements(
+            "dividend", today.isoformat(),
+            (today + timedelta(days=7)).isoformat())
+        held_set = {h.upper() for h in held}
+        for r in rows or []:
+            sym = str(r.get("initiating_symbol") or "").upper()
+            ex = str(r.get("ex_date") or "")
+            if sym not in held_set or len(ex) != 10:
+                continue
+            d = datetime.strptime(ex, "%Y-%m-%d").date()
+            if not (today <= d <= today + timedelta(days=7)):
+                continue
+            cash = r.get("cash")
+            amount = (f" (${float(cash):.2f}/share)"
+                      if cash not in (None, "", "0") else "")
+            when = "today" if d == today else f"{d:%A}"
+            facts.dividends.append(
+                f"{sym} goes ex-dividend {when}{amount} - expect the share "
+                "price to open lower by roughly that amount; the cash "
+                "arrives later as a payment.")
+        facts.dividends = facts.dividends[:3]
 
     async def _options_estimate(self, option_pos: Sequence[dict[str, Any]],
                                 pct_move: Any) -> tuple[float, bool]:
@@ -552,7 +633,19 @@ class MorningEmailService:
             lines.append(f"  {m['symbol']} {fmt_pct(m['pct'])}: {reason}")
         if facts.options_note:
             lines.append(f"  Note: {facts.options_note}")
+        for d in facts.dividends:
+            lines.append(f"  Dividend: {d}")
         lines.append("")
+        if facts.earnings_ahead or facts.earnings_note:
+            lines.append("EARNINGS AHEAD:")
+            for e in facts.earnings_ahead:
+                lines.append(f"  {e['symbol']} reports {e['date']} "
+                             f"({e['when']})")
+            if not facts.earnings_ahead:
+                lines.append("  None of your holdings report this week.")
+            if facts.earnings_note:
+                lines.append(f"  {facts.earnings_note}")
+            lines.append("")
         if facts.holdings_news:
             lines.append("YOUR HOLDINGS IN THE NEWS:")
             lines += [f"  {n['symbol']}: {n['headline']}"
@@ -611,6 +704,23 @@ class MorningEmailService:
         if facts.options_note:
             account_rows += (f"<p style='margin:4px 0;color:#555;"
                              f"font-size:13px'>{esc(facts.options_note)}</p>")
+        for d in facts.dividends:
+            account_rows += (f"<p style='margin:4px 0'><b>Dividend:</b> "
+                             f"{esc(d)}</p>")
+
+        earnings_html = ""
+        if facts.earnings_ahead or facts.earnings_note:
+            for e in facts.earnings_ahead:
+                earnings_html += (
+                    f"<p style='margin:4px 0'><b>{esc(e['symbol'])}</b> "
+                    f"reports {esc(e['date'])} ({esc(e['when'])})</p>")
+            if not facts.earnings_ahead:
+                earnings_html += ("<p style='margin:4px 0'>None of your "
+                                  "holdings report this week.</p>")
+            if facts.earnings_note:
+                earnings_html += (f"<p style='margin:4px 0;color:#555;"
+                                  f"font-size:13px'>"
+                                  f"{esc(facts.earnings_note)}</p>")
 
         if facts.holdings_news:
             news_html = "".join(
@@ -649,6 +759,7 @@ class MorningEmailService:
   <p style="margin:10px 0 0">{esc(prose.vibe)}</p>
   {section("Your account (paper)", account_rows or
            "<p style='margin:4px 0'>No open positions to preview.</p>")}
+  {section("Earnings ahead", earnings_html)}
   {section("Your holdings in the news", news_html)}
   {section("Mix check",
            f"<p style='margin:4px 0'>{esc(prose.mix_check)}</p>" + drift_html)}

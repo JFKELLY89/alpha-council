@@ -495,6 +495,16 @@ class AlpacaRestClient:
         )
         return result if isinstance(result, list) else []
 
+    async def get_corporate_announcements(
+            self, ca_types: str, since: str, until: str
+    ) -> list[dict[str, Any]]:
+        """Corporate actions (trading API; works on paper, probed
+        2026-12-28). since/until are YYYY-MM-DD; ca_types e.g. 'dividend'."""
+        result = await self._get(
+            f"{self.trade_base}/v2/corporate_actions/announcements",
+            {"ca_types": ca_types, "since": since, "until": until})
+        return result if isinstance(result, list) else []
+
     # ------------------------------------------------------------------
     # market data API - options
     # ------------------------------------------------------------------

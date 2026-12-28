@@ -134,6 +134,8 @@ class TradingSession:
                  news: NewsIntelligence | None = None,
                  sec: Any = None,
                  rejected_shadows: Any = None,
+                 earnings: Any = None,
+                 abstention_shadows: Any = None,
                  evolution: Any = None,
                  premarket: Any = None,
                  priors: Any = None,
@@ -155,6 +157,10 @@ class TradingSession:
         self.control = control
         self.news = news
         self.sec = sec
+        # 2026-12-28: dated catalysts in, abstentions measured.
+        self.earnings = earnings
+        self.abstention_shadows = abstention_shadows
+        self._abstention_marked_at: datetime | None = None
         self.evolution = evolution
         self.premarket = premarket
         self.priors = priors
@@ -294,6 +300,37 @@ class TradingSession:
             "INFO", "PREMARKET_SWEEP",
             f"{n_news} news event(s) + {n_sec} filing event(s) persisted "
             "ahead of the brief", {**stats, "sec_events": n_sec})
+        await self._refresh_earnings_calendar(reason="premarket sweep")
+
+    async def _refresh_earnings_calendar(self, *, reason: str,
+                                         only_if_stale: bool = False) -> None:
+        """2026-12-28: one calendar pull a day keeps councils supplied
+        with CONFIRMED dated catalysts. Failures degrade the evidence
+        (yesterday's dates still serve), never a scan."""
+        if self.earnings is None:
+            return
+        try:
+            if only_if_stale and not await self.earnings.is_stale(24.0):
+                return
+            rows = await self.earnings.refresh(now=utc_now())
+            await self.log(
+                "INFO", "EARNINGS_CALENDAR_COLLECTED",
+                f"{rows} confirmed earnings date(s) in the "
+                f"{self.earnings.days_ahead}-day window ({reason})")
+        except Exception as exc:  # noqa: BLE001 - supply, not control
+            await self.log("WARN", "EARNINGS_CALENDAR_FAILED",
+                           f"{reason}: {exc}"[:200])
+
+    async def _dated_events(self, symbol: str) -> list[dict[str, Any]]:
+        """Scheduled-event facts for one candidate's evidence package."""
+        if self.earnings is None:
+            return []
+        try:
+            return await self.earnings.upcoming(symbol, now=utc_now())
+        except Exception as exc:  # noqa: BLE001 - advisory section only
+            await self.log("WARN", "EARNINGS_LOOKUP_FAILED",
+                           f"{symbol}: {exc}"[:160])
+            return []
 
     async def premarket_brief(self) -> None:
         """v2.5 §8: one session-context call. Context only, never scoring.
@@ -632,6 +669,11 @@ class TradingSession:
                         "(early-close aware); no further entries",
                         {"trades_opened": self.summary.trades_opened})
 
+            # 2026-12-28: a desk that started mid-day (or thawed) still
+            # needs dated catalysts; the sweep only runs at 08:45.
+            await self._refresh_earnings_calendar(
+                reason="scan staleness check", only_if_stale=True)
+
             scan_id = make_scan_id()
             self.summary.scans += 1
             rejections = RejectionLog(
@@ -820,7 +862,8 @@ class TradingSession:
                                  "a counter-trend proposal without a "
                                  "dated catalyst is refused at risk."),
                     },
-                    scheduled_events=[],
+                    scheduled_events=await self._dated_events(
+                        candidate.symbol),
                     session_briefing=self.session_briefing)
 
                 # Must match the ID the scanner wrote into candidate_scores,
@@ -935,7 +978,7 @@ class TradingSession:
                              "PRICE stop must sit 1.5-12% below it. "
                              "market_trend is SPY vs its 20-day SMA."),
                 },
-                scheduled_events=[],
+                scheduled_events=await self._dated_events(candidate.symbol),
                 session_briefing=self.session_briefing,
                 recent_outcomes=outcomes_block,
                 symbol_history=history,
@@ -1093,6 +1136,32 @@ class TradingSession:
                 await self.rejected_shadows.mark_open(now)
             except Exception as exc:  # noqa: BLE001 - measurement only
                 await self.log("WARN", "REJECTED_SHADOW_MARK_FAILED",
+                               str(exc)[:200])
+
+        # 2026-12-28: the abstention ledger rides the same cycle. Opening
+        # is cheap SQL every pass; marking is daily-close data, so once an
+        # hour is already generous.
+        if self.abstention_shadows is not None:
+            try:
+                opened = await self.abstention_shadows.open_new(now)
+                if opened:
+                    await self.log(
+                        "INFO", "ABSTENTION_SHADOW_OPENED",
+                        f"{opened} abstained council(s) now shadow-tracked")
+                stale = (self._abstention_marked_at is None
+                         or (now - self._abstention_marked_at
+                             ).total_seconds() >= 3600)
+                if stale:
+                    result = await self.abstention_shadows.mark_open(now)
+                    self._abstention_marked_at = now
+                    if result.get("closed"):
+                        await self.log(
+                            "INFO", "ABSTENTION_SHADOW_SUMMARY",
+                            f"{result['closed']} shadow(s) reached day 10 "
+                            "and closed this pass",
+                            await self.abstention_shadows.summary())
+            except Exception as exc:  # noqa: BLE001 - measurement only
+                await self.log("WARN", "ABSTENTION_SHADOW_FAILED",
                                str(exc)[:200])
 
     async def enforce_cutoff(self) -> None:

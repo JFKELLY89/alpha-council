@@ -124,6 +124,23 @@ morning_email:
   drift_nudge_pct: 5.0          # ETF sleeve drift (pct points) that earns a nudge
   toast_enabled: true
 
+# 2026-12-28 (operator-approved): the desk's first source of CONFIRMED
+# dated catalysts. One Finnhub pull per day (premarket sweep; scans
+# re-pull only when >24h stale); councils receive per-candidate report
+# dates in the evidence package's scheduled_event_risk section.
+earnings_calendar:
+  enabled: true
+  days_ahead: 14                # fetch window (calendar days)
+  evidence_days: 14             # how far ahead a council is told about
+
+# 2026-12-28 (operator-approved): every abstained council leaves a shadow
+# anchored at the candidate's decision-time price, marked off daily
+# closes at trading day 5 and 10. Measurement only - answers whether the
+# PM's discipline is wisdom or paralysis before anyone touches a gate.
+abstention_shadow:
+  enabled: true
+  backfill_since: "2026-12-18"  # vendor-era abstentions onward
+
 fast_score_weights:
   directional_conviction: 0.30         # abs(Momentum - 50) * 2
   relative_volume: 0.25

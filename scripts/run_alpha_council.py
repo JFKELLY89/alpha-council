@@ -66,12 +66,16 @@ from alpha_council.evolution.shadow_runner import ShadowRunner  # noqa: E402
 from alpha_council.execution.order_manager import OrderManager  # noqa: E402
 from alpha_council.execution.position_monitor import PositionMonitor  # noqa: E402
 from alpha_council.execution.presubmit import PreSubmitRefresher  # noqa: E402
+from alpha_council.intelligence.earnings import EarningsCalendar  # noqa: E402
 from alpha_council.intelligence.news import NewsIntelligence  # noqa: E402
 from alpha_council.intelligence.sec import SECIntelligence  # noqa: E402
 from alpha_council.intelligence.validation import (  # noqa: E402
     TickerNameValidator,
 )
 from alpha_council.intelligence.vendors import build_vendors  # noqa: E402
+from alpha_council.journal.abstention_shadow import (  # noqa: E402
+    AbstentionShadowBook,
+)
 from alpha_council.journal.marks import LiveMarkSource  # noqa: E402
 from alpha_council.journal.shadow_book import (  # noqa: E402
     RejectedShadowBook,
@@ -319,6 +323,25 @@ async def run(args: argparse.Namespace) -> int:
         shadows = ShadowBook(db, marks, MarkMethod.ADJUSTED_MID)
         rejected_shadows = RejectedShadowBook(db, marks,
                                               MarkMethod.ADJUSTED_MID)
+
+        # 2026-12-28 batch (operator-approved): dated catalysts in, every
+        # abstention measured. Both are supply/measurement - no gate, no
+        # floor, no sizing changes anywhere in this batch.
+        earnings = None
+        if settings.has_finnhub() and bool(
+                scoring.get("earnings_calendar", {}).get("enabled", True)):
+            earnings = EarningsCalendar(
+                settings.finnhub_api_key.get_secret_value(), db, scoring)
+            say("  earnings calendar: Finnhub lane active - councils now "
+                "see CONFIRMED dated catalysts")
+        abstention_shadows = None
+        if bool(scoring.get("abstention_shadow", {}).get("enabled", True)):
+            async def _daily_closes(symbols, start, end):
+                return await api.get_stock_bars(symbols, "1Day", start, end)
+            abstention_shadows = AbstentionShadowBook(
+                db, _daily_closes, scoring.get("abstention_shadow", {}))
+            say("  abstention shadows: every PM abstention is now marked "
+                "at day 5 and day 10")
         # The monitor gets the mark source (closes priced off CURRENT
         # quotes, advisory triggers live) and the shadow book (variants
         # freeze at the actual exit when the real position closes).
@@ -456,6 +479,7 @@ async def run(args: argparse.Namespace) -> int:
             config=scoring, risk_config=risk_cfg,
             universe_config=universe_cfg, news=news, sec=sec,
             rejected_shadows=rejected_shadows,
+            earnings=earnings, abstention_shadows=abstention_shadows,
             evolution=evolution, premarket=premarket, priors=priors,
             sleeves=sleeves, morning_email=morning_email,
             max_trades=args.max_trades, dry_run=args.dry_run)

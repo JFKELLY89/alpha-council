@@ -602,10 +602,14 @@ def _sweep_session(news=None, sec=None, refresh_fail=False,
         scanner=SimpleNamespace(discovery=SimpleNamespace(refresh=refresh)),
         premarket=Premarket(),
         summary=SimpleNamespace(session_id="sess_test"),
-        session_briefing=None, morning_email=None,
+        session_briefing=None, morning_email=None, earnings=None,
         morning_reset=morning_reset, log=log)
     fake.premarket_intel_sweep = (
         lambda: TradingSession.premarket_intel_sweep(fake))
+    # 2026-12-28: the sweep now also refreshes the earnings calendar;
+    # with earnings=None the real helper is a no-op, as in a keyless desk.
+    fake._refresh_earnings_calendar = (
+        lambda **kw: TradingSession._refresh_earnings_calendar(fake, **kw))
     fake._order = order
     fake._logged = logged
     if news is not None:
