@@ -135,9 +135,13 @@ def classify_track(intel: IntelSummary, source: DiscoverySource,
                    direction: Direction) -> CandidateTrack:
     """EVENT when fresh material evidence exists, otherwise MOMENTUM.
 
-    A symbol injected by SEC or news that then fails the materiality bar
-    falls back to MOMENTUM rather than being dropped: the price action may
-    still be worth trading even when the headline is not.
+    A NEWS-injected symbol that fails the materiality bar falls back to
+    MOMENTUM rather than being dropped: the price action may still be
+    worth trading even when the headline is not. A SEC-injected symbol
+    with no surviving evidence also returns MOMENTUM here (this stays a
+    pure function), but CandidateFeatures forbids that combination, so
+    the scanner rejects it as SEC_EVIDENCE_EVAPORATED before building
+    the candidate (F27).
     """
     if intel.has_material_catalyst:
         return CandidateTrack.EVENT

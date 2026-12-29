@@ -18,10 +18,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Sequence
 
+from pydantic import ValidationError
+
 from alpha_council.db.engine import Database
 from alpha_council.models.candidate import CandidateFeatures
 from alpha_council.models.discovery import FunnelSnapshot
-from alpha_council.models.enums import CandidateTrack, Direction, GateStage
+from alpha_council.models.enums import (
+    CandidateTrack,
+    Direction,
+    DiscoverySource,
+    GateStage,
+)
 from alpha_council.models.trading import OptionStructure
 from alpha_council.options_engine.chain import ChainFilters, ChainService
 from alpha_council.options_engine.spreads import SpreadBuilder, SpreadFilters
@@ -37,6 +44,15 @@ from alpha_council.quant.scoring import (
 )
 from alpha_council.utils.ids import candidate_id, rejection_id
 from alpha_council.utils.time import iso_utc, utc_now
+
+
+def _validation_detail(exc: ValidationError) -> str:
+    """One-line summary of a ValidationError, fit for a rejection row."""
+    try:
+        msg = str(exc.errors()[0].get("msg", exc))
+    except Exception:  # noqa: BLE001 - never let reporting raise
+        msg = str(exc)
+    return " ".join(msg.split())[:160]
 
 
 @dataclass(slots=True)
@@ -120,6 +136,19 @@ class FunnelScanner:
                          else Direction.BEARISH)
             track = classify_track(intel, s.source, direction)
 
+            # F27: a SEC-injected symbol whose filing did not survive to
+            # the evidence window lands on MOMENTUM, which the model
+            # forbids - without its filing it is an uncorroborated mover,
+            # exactly what the desk refuses elsewhere. Reject it here
+            # rather than letting CandidateFeatures raise mid-scan.
+            if (s.source is DiscoverySource.SEC_EVENT
+                    and track is CandidateTrack.MOMENTUM):
+                result.rejections.append(
+                    (s.symbol, "SEC_EVIDENCE_EVAPORATED",
+                     f"SEC-injected, event_count={intel.event_count}",
+                     GateStage.PRESCORE))
+                continue
+
             # Previously restricted to MOMENTUM, which let an EVENT
             # candidate reach council with its catalyst pointing the
             # opposite way to its technical direction. UNH scanned BEARISH
@@ -131,16 +160,25 @@ class FunnelScanner:
                      f"{intel.direction} vs {direction}", GateStage.PRESCORE))
                 continue
 
-            candidate = build_candidate(
-                s, intel, track, as_of=now,
-                data_confidence_factor=data_confidence.get(s.symbol, 1.0),
-                regime=regime_factor(direction, benchmark_return,
-                                     intel.has_material_catalyst,
-                                     self.config.get("regime_factors")),
-                event_risk=0.0 if s.symbol in blocked else 1.0,
-                weights=self.config, tier=tier,
-                config_version=self.config.get("config_version", "v2.4"),
-            )
+            # F27: one candidate violating a model invariant must cost
+            # that candidate, not the scan (NMAD killed all ~200 symbols
+            # of the 09:40 slot on 2026-12-29).
+            try:
+                candidate = build_candidate(
+                    s, intel, track, as_of=now,
+                    data_confidence_factor=data_confidence.get(s.symbol, 1.0),
+                    regime=regime_factor(direction, benchmark_return,
+                                         intel.has_material_catalyst,
+                                         self.config.get("regime_factors")),
+                    event_risk=0.0 if s.symbol in blocked else 1.0,
+                    weights=self.config, tier=tier,
+                    config_version=self.config.get("config_version", "v2.4"),
+                )
+            except ValidationError as exc:
+                result.rejections.append(
+                    (s.symbol, "FEATURE_VALIDATION",
+                     _validation_detail(exc), GateStage.PRESCORE))
+                continue
             result.prescored.append(candidate)
 
         pre_floor = float(tier_cfg.get("pre_score_floor", 62.0))
@@ -181,19 +219,26 @@ class FunnelScanner:
                 continue
 
             result.structures[candidate.symbol] = spreads.structures
-            scored = build_candidate(
-                stage0,
-                IntelSummary() if candidate.track is CandidateTrack.MOMENTUM
-                else intel_by_symbol.get(candidate.symbol, IntelSummary()),
-                candidate.track, as_of=now,
-                data_confidence_factor=candidate.data_confidence_factor,
-                regime=candidate.regime_factor,
-                event_risk=candidate.event_risk_factor,
-                options_opportunity=spreads.options_opportunity_score,
-                options_liquidity=spreads.options_liquidity_score,
-                weights=self.config, tier=tier,
-                config_version=candidate.config_version,
-            )
+            try:
+                scored = build_candidate(
+                    stage0,
+                    IntelSummary()
+                    if candidate.track is CandidateTrack.MOMENTUM
+                    else intel_by_symbol.get(candidate.symbol, IntelSummary()),
+                    candidate.track, as_of=now,
+                    data_confidence_factor=candidate.data_confidence_factor,
+                    regime=candidate.regime_factor,
+                    event_risk=candidate.event_risk_factor,
+                    options_opportunity=spreads.options_opportunity_score,
+                    options_liquidity=spreads.options_liquidity_score,
+                    weights=self.config, tier=tier,
+                    config_version=candidate.config_version,
+                )
+            except ValidationError as exc:
+                result.rejections.append(
+                    (candidate.symbol, "FEATURE_VALIDATION",
+                     _validation_detail(exc), GateStage.OPTIONS_STRUCTURE))
+                continue
             result.prescreened.append(scored)
 
         # ---- stage 3: final ranking -------------------------------
@@ -286,6 +331,20 @@ class FunnelScanner:
                   "NEUTRAL", str(stage), gate, str(detail), None,
                   result.tier, 0, 0, None, "")
                  for sym, gate, detail, stage in result.rejections])
+
+        # F27: a model invariant tripping at runtime is a code-bug signal,
+        # not routine gating - surface it as WARN so the daily review sees
+        # it without the scan having to die for it.
+        feature_rejects = [(sym, detail)
+                           for sym, gate, detail, _ in result.rejections
+                           if gate == "FEATURE_VALIDATION"]
+        if feature_rejects:
+            await self.db.log_event(
+                "WARN", "scanner", "FEATURE_VALIDATION_REJECTED",
+                f"{len(feature_rejects)} candidate(s) failed model "
+                "validation and were skipped; the scan survived",
+                {"scan_id": result.scan_id,
+                 "examples": [f"{s}: {d}" for s, d in feature_rejects[:3]]})
 
         await self.discovery.persist(result.scan_id, result.discovery_symbols,
                                      result.stage0)
