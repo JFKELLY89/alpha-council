@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ from alpha_council.utils.time import (
     is_trading_day,
     parse_et_time,
     session_close_time,
+    to_et,
 )
 
 MARKET_OPEN = time(9, 30)
@@ -183,6 +184,7 @@ class SchedulerPulse:
             self.write_beacon(now)
             if gap is not None:
                 await self._on_thaw(gap)
+            await self._maybe_email_retry(now)
 
     # -- thaw handling --------------------------------------------------
 
@@ -236,6 +238,65 @@ class SchedulerPulse:
             "WHERE event_type = 'PREMARKET_BRIEF' AND occurred_at >= ? "
             "LIMIT 1", (start_utc,))
         return row is not None
+
+    # -- F28: the bounded morning-email retry -----------------------------
+
+    async def _maybe_email_retry(self, now_utc: datetime) -> None:
+        """Fire the session's pending email retry once it is due.
+
+        The session decides and re-checks (it schedules on a failed
+        chain and verifies delivery again before re-running); the pulse
+        only supplies the clock. A session without the attribute - or
+        with nothing pending - costs one getattr per tick.
+        """
+        due = getattr(self.session, "email_retry_at", None)
+        if due is None or now_utc < due:
+            return
+        try:
+            await self.session.run_morning_email_retry()
+        except Exception as exc:  # noqa: BLE001 - pulse must survive
+            try:
+                await self.db.log_event(
+                    "WARN", "liveness", "MORNING_EMAIL_RETRY_FAILED",
+                    str(exc)[:300], None)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# ---------------------------------------------------------------------------
+# F28: one bounded morning-email retry (Dec 31, 2026). A chain that ran
+# and failed used to cost the whole edition: Dec 30's four-minute WiFi
+# gap at 08:45 lost the day's email even though connectivity was back by
+# 08:50 - the catch-up above only covers a chain that NEVER ran. Decision
+# logic lives here (pure, like watchdog_assess); the session owns the
+# state and the pulse fires the attempt.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EmailRetryPlan:
+    action: str          # "none" | "schedule" | "exhausted" | "too_late"
+    retry_at: datetime | None = None
+
+
+def plan_email_retry(*, delivered: bool, attempted: bool,
+                     now_utc: datetime,
+                     retry_minutes: int = 15) -> EmailRetryPlan:
+    """What to do about the email now that the morning chain finished.
+
+    delivered: today's edition reached the operator (the SMTP send was
+    logged; without SMTP, a local copy was produced this run).
+    attempted: a retry was already scheduled today - the retry is
+    bounded to exactly one, so a second failure is final.
+    """
+    if delivered or retry_minutes <= 0:
+        return EmailRetryPlan("none")
+    if attempted:
+        return EmailRetryPlan("exhausted")
+    retry_at = now_utc + timedelta(minutes=retry_minutes)
+    if to_et(retry_at).time() > BRIEF_CATCHUP_UNTIL:
+        return EmailRetryPlan("too_late")
+    return EmailRetryPlan("schedule", retry_at)
 
 
 # ---------------------------------------------------------------------------

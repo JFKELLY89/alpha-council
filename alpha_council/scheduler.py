@@ -37,6 +37,7 @@ from alpha_council.agents.outcomes import recent_outcomes, symbol_session_histor
 from alpha_council.audit import rhetoric
 from alpha_council.db.engine import Database
 from alpha_council.intelligence.news import NewsIntelligence
+from alpha_council.liveness import plan_email_retry
 from alpha_council.models.candidate import CandidateFeatures
 from alpha_council.journal.trade_journal import RejectionLog
 from alpha_council.quant.scoring import IntelSummary, summarize_intel
@@ -186,6 +187,10 @@ class TradingSession:
         self._regime: dict[str, Any] | None = None
         self._regime_date: str | None = None
         self._gov_logged: set[str] = set()
+        # F28 (2026-12-31): one bounded morning-email retry per day.
+        # In-memory on purpose: a restart or a new day clears it.
+        self.email_retry_at: datetime | None = None
+        self.email_retry_attempted = False
 
     # ---- guards ------------------------------------------------------
 
@@ -227,6 +232,8 @@ class TradingSession:
         self.summary = SessionSummary(session_id=session_id,
                                       started_at=utc_now())
         self.cutoff_reached = False
+        self.email_retry_at = None
+        self.email_retry_attempted = False
         await self.budget.load()            # refresh daily spend windows
         await self.log("INFO", "MORNING_RESET",
                        f"session {session_id} started at tier "
@@ -360,11 +367,83 @@ class TradingSession:
         # (or without one when generation failed). Reporting-only; its
         # own run() never raises, but belt-and-braces here anyway.
         if self.morning_email is not None:
+            produced = False
             try:
-                await self.morning_email.run(brief)
+                produced = bool(await self.morning_email.run(brief))
             except Exception as exc:  # noqa: BLE001
                 await self.log("WARN", "MORNING_EMAIL_FAILED",
                                str(exc)[:200])
+            await self._after_morning_email(produced)
+
+    async def _morning_email_sent_today(self) -> bool:
+        start_et = to_et(utc_now()).replace(hour=0, minute=0, second=0,
+                                            microsecond=0)
+        row = await self.db.fetchone(
+            "SELECT 1 AS present FROM system_events "
+            "WHERE event_type = 'MORNING_EMAIL_SENT' AND occurred_at >= ? "
+            "LIMIT 1", (start_et.astimezone(timezone.utc).isoformat(),))
+        return row is not None
+
+    async def _after_morning_email(self, produced: bool) -> None:
+        """F28: schedule one bounded retry when the edition did not go out.
+
+        Dec 30: a four-minute WiFi gap at 08:45 cost the whole day's
+        email - a chain that ran-and-failed was never retried (the F25
+        catch-up covers only one that never ran). The retry re-enters
+        premarket_brief, which is idempotent per session date, so a
+        half-failed chain heals instead of double-running. Delivery is
+        judged by the MORNING_EMAIL_SENT event when SMTP is configured,
+        because run() also returns True for a written-but-unsent copy.
+        """
+        if self.morning_email is None:
+            return
+        delivered = produced
+        if self.morning_email.settings.has_smtp():
+            delivered = await self._morning_email_sent_today()
+        plan = plan_email_retry(
+            delivered=delivered,
+            attempted=self.email_retry_attempted,
+            now_utc=utc_now(),
+            retry_minutes=int(
+                self.morning_email.cfg.get("retry_minutes", 15)))
+        if plan.action == "schedule":
+            self.email_retry_at = plan.retry_at
+            self.email_retry_attempted = True
+            await self.log("INFO", "MORNING_EMAIL_RETRY_SCHEDULED",
+                           f"no edition went out; one re-attempt at "
+                           f"{to_et(plan.retry_at):%H:%M} ET")
+        elif plan.action == "exhausted":
+            self.email_retry_at = None
+            await self.log("WARN", "MORNING_EMAIL_RETRY_EXHAUSTED",
+                           "the retry also produced no edition; done for "
+                           "today (the 10:00 watchdog is the backstop)")
+        elif plan.action == "too_late":
+            self.email_retry_at = None
+            await self.log("INFO", "MORNING_EMAIL_RETRY_SKIPPED",
+                           "no edition went out, but the morning window "
+                           "is over; not retrying this late")
+        else:
+            self.email_retry_at = None
+
+    async def run_morning_email_retry(self) -> None:
+        """F28: the pulse-fired re-attempt, bounded to one per day.
+
+        Re-checks delivery first: an F25 wake catch-up may have re-run
+        the chain meanwhile (a failed brief leaves no PREMARKET_BRIEF
+        event, so _briefed_today says no) and already sent today's
+        edition - re-entering then would send it twice.
+        """
+        self.email_retry_at = None
+        if self.morning_email is None:
+            return
+        if (self.morning_email.settings.has_smtp()
+                and await self._morning_email_sent_today()):
+            await self.log("INFO", "MORNING_EMAIL_RETRY_SKIPPED",
+                           "edition already delivered by another path")
+            return
+        await self.log("INFO", "MORNING_EMAIL_RETRY",
+                       "re-running the morning chain (one bounded retry)")
+        await self.premarket_brief()
 
     async def _councils_remaining_today(self) -> int:
         """Enforce the tier's max_councils_per_day, which nothing did.

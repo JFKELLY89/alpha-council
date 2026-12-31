@@ -404,6 +404,10 @@ async def test_premarket_brief_triggers_the_email():
         session_briefing=None, morning_reset=morning_reset, log=log)
     fake.premarket_intel_sweep = (
         lambda: TradingSession.premarket_intel_sweep(fake))
+
+    async def _after(produced):   # F28 wiring, tested in its own file
+        pass
+    fake._after_morning_email = _after
     await TradingSession.premarket_brief(fake)
     assert order == ["reset", "brief", "email"]
 
@@ -435,5 +439,9 @@ async def test_email_failure_is_contained():
         session_briefing=None, morning_reset=morning_reset, log=log)
     fake.premarket_intel_sweep = (
         lambda: TradingSession.premarket_intel_sweep(fake))
+
+    async def _after(produced):   # F28 wiring, tested in its own file
+        pass
+    fake._after_morning_email = _after
     await TradingSession.premarket_brief(fake)      # must not raise
     assert "MORNING_EMAIL_FAILED" in logged

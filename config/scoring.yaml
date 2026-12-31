@@ -123,6 +123,8 @@ morning_email:
   max_headlines: 4              # holdings-in-the-news cap
   drift_nudge_pct: 5.0          # ETF sleeve drift (pct points) that earns a nudge
   toast_enabled: true
+  retry_minutes: 15             # F28: one bounded re-run of the morning
+                                # chain when the edition failed (0 = off)
 
 # 2026-12-28 (operator-approved): the desk's first source of CONFIRMED
 # dated catalysts. One Finnhub pull per day (premarket sweep; scans
